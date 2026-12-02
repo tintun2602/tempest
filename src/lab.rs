@@ -276,7 +276,10 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
         let mut mine: Vec<&LabTrade> = trades.iter().filter(|t| t.strategy == live).collect();
         mine.sort_by_key(|t| t.exit_time);
         for t in mine {
-            println!("LAB_TRADE {} {} {} {:.6}", t.exit_time, t.short, t.out_of_sample, t.ret);
+            println!(
+                "LAB_TRADE {} {} {} {:.6}",
+                t.exit_time, t.short, t.out_of_sample, t.ret
+            );
         }
     }
     let mut report = build_report(&trades, live, days, config, venue);

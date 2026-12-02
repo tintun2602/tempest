@@ -58,6 +58,62 @@ pub fn atr(highs: &[f64], lows: &[f64], closes: &[f64], period: usize) -> Vec<f6
     result
 }
 
+/// Average Directional Index (Wilder) over `period`.
+///
+/// Measures trend strength regardless of direction: high means trending, low
+/// means ranging. Returns a Vec aligned with the input; entries before index
+/// `2 * period - 1` are `NAN`. Zero movement gives DX 0, not NAN.
+pub fn adx(highs: &[f64], lows: &[f64], closes: &[f64], period: usize) -> Vec<f64> {
+    let len = closes.len();
+    if period == 0 || len < 2 * period || highs.len() != len || lows.len() != len {
+        return vec![f64::NAN; len];
+    }
+    let p = period as f64;
+    let mut tr = vec![0.0; len];
+    let mut plus = vec![0.0; len];
+    let mut minus = vec![0.0; len];
+    for i in 1..len {
+        let up = highs[i] - highs[i - 1];
+        let down = lows[i - 1] - lows[i];
+        plus[i] = if up > down && up > 0.0 { up } else { 0.0 };
+        minus[i] = if down > up && down > 0.0 { down } else { 0.0 };
+        tr[i] = (highs[i] - lows[i])
+            .max((highs[i] - closes[i - 1]).abs())
+            .max((lows[i] - closes[i - 1]).abs());
+    }
+    // Wilder-smoothed sums, seeded with the first `period` values (from 1).
+    let mut str_: f64 = tr[1..=period].iter().sum();
+    let mut sp: f64 = plus[1..=period].iter().sum();
+    let mut sm: f64 = minus[1..=period].iter().sum();
+    let dx = |str_: f64, sp: f64, sm: f64| -> f64 {
+        if str_ <= 0.0 {
+            return 0.0;
+        }
+        let (pdi, mdi) = (100.0 * sp / str_, 100.0 * sm / str_);
+        let sum = pdi + mdi;
+        if sum <= 0.0 {
+            0.0
+        } else {
+            100.0 * (pdi - mdi).abs() / sum
+        }
+    };
+    let mut dxs = vec![f64::NAN; len];
+    dxs[period] = dx(str_, sp, sm);
+    for i in period + 1..len {
+        str_ = str_ - str_ / p + tr[i];
+        sp = sp - sp / p + plus[i];
+        sm = sm - sm / p + minus[i];
+        dxs[i] = dx(str_, sp, sm);
+    }
+    let mut result = vec![f64::NAN; len];
+    let first = 2 * period - 1;
+    result[first] = dxs[period..=first].iter().sum::<f64>() / p;
+    for i in first + 1..len {
+        result[i] = (result[i - 1] * (p - 1.0) + dxs[i]) / p;
+    }
+    result
+}
+
 /// Compute RSI (Relative Strength Index) from close prices with the given `period`.
 /// Uses the smoothed (Wilder) method. Returns NAN for indices with insufficient data.
 pub fn rsi(closes: &[f64], period: usize) -> Vec<f64> {
@@ -208,6 +264,32 @@ pub fn find_nearest_swing_high(highs: &[f64], window: usize, above: f64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_adx_strong_trend_high_flat_low() {
+        // Steady climb: every bar makes a higher high and higher low.
+        let n = 60;
+        let closes: Vec<f64> = (0..n).map(|i| 100.0 + 2.0 * i as f64).collect();
+        let highs: Vec<f64> = closes.iter().map(|c| c + 1.0).collect();
+        let lows: Vec<f64> = closes.iter().map(|c| c - 1.0).collect();
+        let out = adx(&highs, &lows, &closes, 14);
+        assert!(out[..27].iter().all(|v| v.is_nan()), "warmup must be NAN");
+        assert!(out[27].is_finite());
+        assert!(out[n - 1] > 40.0, "trend ADX too low: {}", out[n - 1]);
+        // Oscillating sideways series.
+        let closes: Vec<f64> = (0..n)
+            .map(|i| 100.0 + if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let highs: Vec<f64> = closes.iter().map(|c| c + 1.0).collect();
+        let lows: Vec<f64> = closes.iter().map(|c| c - 1.0).collect();
+        let out = adx(&highs, &lows, &closes, 14);
+        assert!(out[n - 1] < 15.0, "flat ADX too high: {}", out[n - 1]);
+        // Perfectly flat: zero, not NAN.
+        let flat = vec![100.0; n];
+        assert_eq!(adx(&flat, &flat, &flat, 14)[n - 1], 0.0);
+        // Too short.
+        assert!(adx(&flat[..20], &flat[..20], &flat[..20], 14)[19].is_nan());
+    }
 
     #[test]
     fn test_atr_basic_range() {

@@ -37,6 +37,9 @@ pub enum StrategyKind {
     /// Close above the upper Bollinger band right after a volatility squeeze,
     /// price above the trend EMA200; out below the middle line.
     Squeeze,
+    /// Range regime (4h ADX under `RANGE_ADX_MAX`): fade closes outside the
+    /// Bollinger bands with RSI washed out; out at the middle line.
+    Range,
 }
 
 /// One day of bars on the live 15m signal interval. A five-hour channel fired
@@ -58,6 +61,9 @@ const BB_MULT: f64 = 2.0;
 const SQUEEZE_WINDOW: usize = 80;
 const SQUEEZE_PCT: usize = 20;
 const _: () = assert!(SQUEEZE_WINDOW + BB_PERIOD <= crate::lab::SIGNAL_WINDOW);
+/// Range: no new entries while the signal-interval ADX is at or above this.
+const RANGE_ADX_MAX: f64 = 20.0;
+const ADX_PERIOD: usize = 14;
 const OVERSOLD: f64 = 30.0;
 const RECOVERED: f64 = 60.0;
 /// Mean-reversion short: signal RSI above `OVERBOUGHT` below the trend EMA200,
@@ -70,13 +76,14 @@ const FADED: f64 = 40.0;
 const STOP_ATR: f64 = 1.5;
 
 impl StrategyKind {
-    pub const ALL: [StrategyKind; 6] = [
+    pub const ALL: [StrategyKind; 7] = [
         StrategyKind::TrendPullback,
         StrategyKind::Breakout,
         StrategyKind::MeanReversion,
         StrategyKind::Donchian,
         StrategyKind::EmaCross,
         StrategyKind::Squeeze,
+        StrategyKind::Range,
     ];
 
     pub fn name(self) -> &'static str {
@@ -87,6 +94,7 @@ impl StrategyKind {
             StrategyKind::Donchian => "donchian",
             StrategyKind::EmaCross => "ema_cross",
             StrategyKind::Squeeze => "squeeze",
+            StrategyKind::Range => "range",
         }
     }
 
@@ -124,6 +132,7 @@ impl StrategyKind {
             StrategyKind::Donchian => donchian(symbol, snap, signal_candles),
             StrategyKind::EmaCross => ema_cross(symbol, snap, signal_candles),
             StrategyKind::Squeeze => squeeze(symbol, snap, signal_candles),
+            StrategyKind::Range => range(symbol, snap, signal_candles),
         }
     }
 }
@@ -144,6 +153,7 @@ impl StrategyKind {
             StrategyKind::Donchian => donchian_short(snap, signal_candles),
             StrategyKind::EmaCross => ema_cross_short(snap, signal_candles),
             StrategyKind::Squeeze => squeeze_short(snap, signal_candles),
+            StrategyKind::Range => range_short(snap, signal_candles),
         }
     }
 }
@@ -523,6 +533,66 @@ fn squeeze_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
     ShortDecision::Hold
 }
 
+/// Last-bar state for Range: (ADX, RSI, Bollinger upper/middle/lower). `None`
+/// until the ADX, RSI and bands are all defined.
+fn range_state(bars: &[Candle]) -> Option<(f64, f64, (f64, f64, f64))> {
+    let n = bars.len();
+    if n < 2 * ADX_PERIOD || n < BB_PERIOD {
+        return None;
+    }
+    let closes: Vec<f64> = bars.iter().map(|c| c.close).collect();
+    let highs: Vec<f64> = bars.iter().map(|c| c.high).collect();
+    let lows: Vec<f64> = bars.iter().map(|c| c.low).collect();
+    let adx = *indicators::adx(&highs, &lows, &closes, ADX_PERIOD).last()?;
+    let rsi = *indicators::rsi(&closes, 14).last()?;
+    if !(adx.is_finite() && rsi.is_finite()) {
+        return None;
+    }
+    Some((adx, rsi, bollinger_at(&closes, n - 1)))
+}
+
+fn range(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSignal {
+    let price = snap.current_price;
+    let Some((adx, rsi, (_, mid, lower))) = range_state(bars) else {
+        return hold(symbol, snap, "not enough signal bars");
+    };
+    if price >= mid {
+        return sell(
+            symbol,
+            snap,
+            format!("Close {price:.2} back at Bollinger middle {mid:.2}"),
+        );
+    }
+    if adx < RANGE_ADX_MAX && price < lower && rsi < OVERSOLD {
+        return buy_with_atr_stop(
+            symbol,
+            snap,
+            format!(
+                "Range fade: {price:.2} below lower band {lower:.2}, RSI {rsi:.1} < {OVERSOLD}, ADX {adx:.1} < {RANGE_ADX_MAX}"
+            ),
+        );
+    }
+    hold(
+        symbol,
+        snap,
+        &format!("no range entry (ADX {adx:.1}, RSI {rsi:.1})"),
+    )
+}
+
+fn range_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
+    let price = snap.current_price;
+    let Some((adx, rsi, (upper, mid, _))) = range_state(bars) else {
+        return ShortDecision::Hold;
+    };
+    if price <= mid {
+        return ShortDecision::Cover;
+    }
+    if adx < RANGE_ADX_MAX && price > upper && rsi > OVERBOUGHT {
+        return short_with_atr_stop(snap);
+    }
+    ShortDecision::Hold
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +954,52 @@ mod tests {
             eval_short(k, &snap(100.5), &squeeze_bars(100.5)),
             ShortDecision::Cover
         );
+    }
+
+    /// Strong steady trend: ADX high.
+    fn trend_bars(down: bool) -> Vec<Candle> {
+        let mut closes: Vec<f64> = (0..60).map(|i| 100.0 + 2.0 * i as f64).collect();
+        if down {
+            closes.reverse();
+        }
+        closes_to_bars(&closes)
+    }
+
+    #[test]
+    fn range_long_entry_short_entry_exit_and_adx_gate() {
+        let k = StrategyKind::Range;
+        // Long: a sharp drop closes under the lower band with RSI washed out.
+        let mut closes: Vec<f64> = (0..55)
+            .map(|i| 100.0 + if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
+        closes.extend([98.5, 96.5, 94.5, 92.5, 90.0]);
+        let dn = closes_to_bars(&closes);
+        let (adx, rsi, (_, mid, lower)) = range_state(&dn).unwrap();
+        assert!(adx < RANGE_ADX_MAX && rsi < OVERSOLD, "adx {adx} rsi {rsi}");
+        assert!(90.0 < lower && 90.0 < mid);
+        let s = eval_long(k, &snap(90.0), &dn);
+        assert_eq!(s.signal, Signal::Buy, "{}", s.reasoning);
+        assert!((s.stop_loss - 87.0).abs() < 1e-9);
+        // Same bars, price not below the lower band: no entry.
+        assert_eq!(eval_long(k, &snap(100.0), &dn).signal, Signal::Sell);
+        // Short mirror.
+        let up: Vec<f64> = closes.iter().map(|c| 200.0 - c).collect();
+        let upb = closes_to_bars(&up);
+        assert_eq!(eval_short(k, &snap(110.0), &upb), enter(110.0));
+        // Exit: at or above the middle line sells, at or below covers.
+        assert_eq!(eval_long(k, &snap(mid), &dn).signal, Signal::Sell);
+        assert_eq!(eval_short(k, &snap(mid), &dn), ShortDecision::Cover);
+        // No entry when ADX is high, even with the same price extremes.
+        let tdn = trend_bars(true);
+        let (adx, _, (_, mid, lower)) = range_state(&tdn).unwrap();
+        assert!(adx >= RANGE_ADX_MAX, "adx {adx}");
+        let p = lower - 1.0;
+        assert!(p < mid);
+        assert_ne!(eval_long(k, &snap(p), &tdn).signal, Signal::Buy);
+        let tup = trend_bars(false);
+        let (_, _, (upper, _, _)) = range_state(&tup).unwrap();
+        assert_eq!(eval_short(k, &snap(upper + 1.0), &tup), ShortDecision::Hold);
+        // Too little history: hold.
+        assert_eq!(eval_long(k, &snap(90.0), &dn[..20]).signal, Signal::Hold);
     }
 }
