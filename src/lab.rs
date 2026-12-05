@@ -734,13 +734,31 @@ fn ratchet_ladder(pos: &mut OpenTrade) {
     }
 }
 
+/// Research: `LAB_TIGHT_AFTER_ATR` and `LAB_TIGHT_TRAIL_ATR`: once the best
+/// price is that many ATR our way, trail at the tighter multiple.
+fn tight_trail() -> (f64, f64) {
+    let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    (get("LAB_TIGHT_AFTER_ATR"), get("LAB_TIGHT_TRAIL_ATR"))
+}
+
 /// The stop as the live executor holds it: the chandelier trail when
 /// `TRAILING_STOP_ATR` is set, never looser than the initial stop.
 fn effective_stop(pos: &OpenTrade, params: &StrategyParams) -> f64 {
     if params.trailing_stop_atr <= 0.0 || !pos.atr_at_entry.is_finite() || pos.atr_at_entry <= 0.0 {
         return pos.stop;
     }
-    let trail = params.trailing_stop_atr * pos.atr_at_entry;
+    let moved = if pos.short {
+        pos.entry_price - pos.extreme
+    } else {
+        pos.extreme - pos.entry_price
+    } / pos.atr_at_entry;
+    let (after, tight) = tight_trail();
+    let mult = if after > 0.0 && tight > 0.0 && moved >= after {
+        tight.min(params.trailing_stop_atr)
+    } else {
+        params.trailing_stop_atr
+    };
+    let trail = mult * pos.atr_at_entry;
     if pos.short {
         pos.stop.min(pos.extreme + trail)
     } else {
