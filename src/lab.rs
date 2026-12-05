@@ -451,6 +451,7 @@ fn simulate(
                         pos.stop.max(pos.entry_price)
                     };
                 }
+                ratchet_ladder(pos);
             }
         }
 
@@ -696,6 +697,41 @@ fn venue_fill(
         costs.sell_fill(price)
     };
     (fill, false)
+}
+
+/// Research: `LAB_PROFIT_LADDER` = `gain:lock,...` in price percent. Once the
+/// best price has moved `gain` % our way, the stop is at least `lock` % in
+/// profit.
+fn profit_ladder() -> &'static [(f64, f64)] {
+    static LADDER: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    LADDER.get_or_init(|| {
+        std::env::var("LAB_PROFIT_LADDER")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|p| {
+                let (g, l) = p.split_once(':')?;
+                Some((g.trim().parse().ok()?, l.trim().parse().ok()?))
+            })
+            .collect()
+    })
+}
+
+fn ratchet_ladder(pos: &mut OpenTrade) {
+    let gain = if pos.short {
+        (pos.entry_price - pos.extreme) / pos.entry_price
+    } else {
+        (pos.extreme - pos.entry_price) / pos.entry_price
+    } * 100.0;
+    for &(at, lock) in profit_ladder() {
+        if gain >= at {
+            let level = if pos.short {
+                pos.entry_price * (1.0 - lock / 100.0)
+            } else {
+                pos.entry_price * (1.0 + lock / 100.0)
+            };
+            pos.stop = if pos.short { pos.stop.min(level) } else { pos.stop.max(level) };
+        }
+    }
 }
 
 /// The stop as the live executor holds it: the chandelier trail when
