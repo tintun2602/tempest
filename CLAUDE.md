@@ -41,6 +41,8 @@ ten pairs before that, so its numbers are not confirmed for these four), `MAX_OP
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
 `BREAKEVEN_ROI_PCT=50`: at +50 % on margin the stop moves to the entry
 (owner, 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
+`KEEP_PROFIT_PCT=50`, `KEEP_FROM_ROI_PCT=50` (owner, 2026-12-05): from +50 % ROI the stop keeps half of the gain
+at the mark (tightening only, so half of the best gain seen at the 5-minute polls).
 `TRAILING_STOP_ATR=2` (owner, 2026-11-20; 3 from 2026-11-19): no fixed target; the stop trails the
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
 `PAUSE_ENTRIES=false` (owner, 2026-12-05 morning; true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).

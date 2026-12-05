@@ -547,6 +547,26 @@ async fn manage_symbol<E: FuturesExchange>(
                 warn!("{symbol}: trailing stop not moved: {e}");
             }
         }
+        if let Some(level) = keep_level(pos, f64::from(leverage), &KeepProfit::from_env()) {
+            let step = atr.map_or(0.0, |a| TRAIL_MIN_STEP_ATR * a);
+            let moved = move_stop(
+                ex,
+                &filters,
+                pos,
+                level,
+                step,
+                StopMove::Keep,
+                notifier,
+                &RETRY_DELAYS,
+            )
+            .await;
+            if let Err(e) = moved {
+                if e.contains(NO_STOP) || is_rate_limited(&e) {
+                    return Err(e);
+                }
+                warn!("{symbol}: keep-profit stop not moved: {e}");
+            }
+        }
         if let Some(s) = snap.as_ref() {
             if lock_due(pos, s.rsi_14, params) {
                 let file = crate::risk::state_dir_from_env().join(LOCK_FILE);
@@ -1148,6 +1168,54 @@ fn trailing_level(short: bool, mark: f64, atr: f64, k: f64) -> f64 {
 enum StopMove {
     BreakEven,
     Trail,
+    Keep,
+}
+
+/// `KEEP_PROFIT_PCT` and `KEEP_FROM_ROI_PCT` (owner, 2026-12-05): once a
+/// position is at least `from_roi` % up on its margin, the stop keeps
+/// `keep` % of the gain at the mark. The stop only tightens, so this keeps a
+/// share of the best gain seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KeepProfit {
+    keep: f64,
+    from_roi: f64,
+}
+
+impl KeepProfit {
+    fn from_env() -> Self {
+        let get = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        };
+        Self {
+            keep: get("KEEP_PROFIT_PCT").clamp(0.0, 99.0) / 100.0,
+            from_roi: get("KEEP_FROM_ROI_PCT").max(0.0),
+        }
+    }
+}
+
+/// The stop level that keeps the configured share of the gain at the mark,
+/// or `None` when the rule is off or the position is not far enough up.
+fn keep_level(pos: &FuturesPosition, leverage: f64, rule: &KeepProfit) -> Option<f64> {
+    if rule.keep <= 0.0 || pos.entry_price <= 0.0 || pos.mark_price <= 0.0 {
+        return None;
+    }
+    let gain = if pos.is_short() {
+        pos.entry_price - pos.mark_price
+    } else {
+        pos.mark_price - pos.entry_price
+    };
+    if gain <= 0.0 || gain / pos.entry_price * leverage * 100.0 < rule.from_roi {
+        return None;
+    }
+    Some(if pos.is_short() {
+        pos.entry_price - rule.keep * gain
+    } else {
+        pos.entry_price + rule.keep * gain
+    })
 }
 
 /// Tighten the stop to `level` when every stop on the closing side is
@@ -1172,7 +1240,7 @@ async fn move_stop<E: FuturesExchange>(
         return Ok(());
     }
     // A trailing level on the wrong side of the mark would fire at once.
-    if what == StopMove::Trail
+    if what != StopMove::BreakEven
         && (pos.mark_price <= 0.0
             || if short {
                 level <= pos.mark_price
@@ -1190,7 +1258,7 @@ async fn move_stop<E: FuturesExchange>(
         .collect();
     // Normally `ensure_stop` has placed one first. A trail never adds a
     // stop of its own; break-even places one at the entry, as it always has.
-    if stops.is_empty() && what == StopMove::Trail {
+    if stops.is_empty() && what != StopMove::BreakEven {
         return Ok(());
     }
     let tight_enough = |p: f64| {
@@ -1208,6 +1276,7 @@ async fn move_stop<E: FuturesExchange>(
     let label = match what {
         StopMove::BreakEven => "break-even",
         StopMove::Trail => "trailing",
+        StopMove::Keep => "keep-profit",
     };
     for old in &stops {
         ex.cancel_trigger(&pos.symbol, old.id)
@@ -1256,6 +1325,10 @@ async fn move_stop<E: FuturesExchange>(
         // Every few cycles while a trade runs: the log, not Telegram.
         StopMove::Trail => info!(
             "{}: trailing stop moved to {stop} (mark {:.2})",
+            pos.symbol, pos.mark_price
+        ),
+        StopMove::Keep => info!(
+            "{}: keep-profit stop moved to {stop} (mark {:.2})",
             pos.symbol, pos.mark_price
         ),
     }
@@ -1648,6 +1721,25 @@ mod tests {
             mark_price: 2_000.0,
             liquidation_price: 0.0,
         }
+    }
+
+    #[test]
+    fn keep_profit_keeps_half_of_the_gain_from_fifty_roi() {
+        let rule = KeepProfit { keep: 0.5, from_roi: 50.0 };
+        let mut short = position(-1.0);
+        // 2 % down at 20x is 40 % ROI: not yet.
+        short.mark_price = 1_960.0;
+        assert_eq!(keep_level(&short, 20.0, &rule), None);
+        // 10 % down is 200 % ROI: the stop keeps half, 5 % below entry.
+        short.mark_price = 1_800.0;
+        assert_eq!(keep_level(&short, 20.0, &rule), Some(1_900.0));
+        let mut long = position(1.0);
+        long.mark_price = 2_100.0;
+        assert_eq!(keep_level(&long, 20.0, &rule), Some(2_050.0));
+        long.mark_price = 1_900.0;
+        assert_eq!(keep_level(&long, 20.0, &rule), None);
+        let off = KeepProfit { keep: 0.0, from_roi: 50.0 };
+        assert_eq!(keep_level(&long, 20.0, &off), None);
     }
 
     /// Three retries, no waiting.
