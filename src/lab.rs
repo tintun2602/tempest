@@ -759,10 +759,34 @@ fn effective_stop(pos: &OpenTrade, params: &StrategyParams) -> f64 {
         params.trailing_stop_atr
     };
     let trail = mult * pos.atr_at_entry;
-    if pos.short {
+    let stop = if pos.short {
         pos.stop.min(pos.extreme + trail)
     } else {
         pos.stop.max(pos.extreme - trail)
+    };
+    keep_share(pos, stop)
+}
+
+/// Research: `LAB_KEEP_PCT` of the best gain is kept once that gain is at
+/// least `LAB_KEEP_FROM` price percent.
+fn keep_share(pos: &OpenTrade, stop: f64) -> f64 {
+    let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let (keep, from) = (get("LAB_KEEP_PCT") / 100.0, get("LAB_KEEP_FROM"));
+    if keep <= 0.0 {
+        return stop;
+    }
+    let peak = if pos.short {
+        pos.entry_price - pos.extreme
+    } else {
+        pos.extreme - pos.entry_price
+    };
+    if peak / pos.entry_price * 100.0 < from {
+        return stop;
+    }
+    if pos.short {
+        stop.min(pos.entry_price - keep * peak)
+    } else {
+        stop.max(pos.entry_price + keep * peak)
     }
 }
 
