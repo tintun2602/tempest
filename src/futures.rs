@@ -376,6 +376,12 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
     wallet: Option<&mut Wallet<W>>,
 ) -> Result<(), String> {
     if watch_only() {
+        if let Err(e) = guard_stops(ex, notifier).await {
+            if e.contains(NO_STOP) || is_rate_limited(&e) {
+                return Err(e);
+            }
+            warn!("stop guard: {e}");
+        }
         match write_book(ex, config).await {
             Ok((positions, orders)) => {
                 for msg in status_updates(now_ms(), &positions, &orders) {
@@ -1723,6 +1729,93 @@ async fn watch_symbol<E: FuturesExchange>(
 /// Watch mode: the owner's own positions and their stop and target orders,
 /// written each cycle to `book.md` in the state directory for the status
 /// report, so they can be checked without screenshots. Read only.
+/// Watch mode's one write (owner, 2026-12-07: «flytte SL kan den gjøre»):
+/// on his own positions the stop is moved, tightening only, to the entry
+/// once the price is `WATCH_BE_PCT` his way, and from `WATCH_KEEP_FROM_PCT`
+/// it keeps `WATCH_KEEP_PCT` of the gain. Nothing is opened or closed, his
+/// target is not touched, and a position without a stop gets none here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StopGuard {
+    breakeven_pct: f64,
+    keep_from_pct: f64,
+    keep_share: f64,
+}
+
+impl StopGuard {
+    fn from_env() -> Self {
+        let get = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0)
+        };
+        Self {
+            breakeven_pct: get("WATCH_BE_PCT"),
+            keep_from_pct: get("WATCH_KEEP_FROM_PCT"),
+            keep_share: get("WATCH_KEEP_PCT").min(99.0) / 100.0,
+        }
+    }
+}
+
+/// Where the guard wants the stop, or `None` while the trade is not far
+/// enough in profit.
+fn guard_level(p: &FuturesPosition, g: &StopGuard) -> Option<f64> {
+    if p.entry_price <= 0.0 || p.mark_price <= 0.0 {
+        return None;
+    }
+    let gain = if p.is_short() {
+        p.entry_price - p.mark_price
+    } else {
+        p.mark_price - p.entry_price
+    };
+    let pct = gain / p.entry_price * 100.0;
+    let keep = if g.keep_share > 0.0 && g.keep_from_pct > 0.0 && pct >= g.keep_from_pct {
+        g.keep_share * gain
+    } else if g.breakeven_pct > 0.0 && pct >= g.breakeven_pct {
+        0.0
+    } else {
+        return None;
+    };
+    Some(if p.is_short() {
+        p.entry_price - keep
+    } else {
+        p.entry_price + keep
+    })
+}
+
+async fn guard_stops<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), String> {
+    let g = StopGuard::from_env();
+    if g.breakeven_pct <= 0.0 && g.keep_from_pct <= 0.0 {
+        return Ok(());
+    }
+    for p in ex
+        .positions()
+        .await?
+        .into_iter()
+        .filter(|p| p.amount != 0.0)
+    {
+        let Some(level) = guard_level(&p, &g) else {
+            continue;
+        };
+        let filters = ex.filters(&p.symbol).await?;
+        // Moves under 0.1 % of the price wait for a bigger one.
+        let step = 0.001 * p.mark_price;
+        move_stop(
+            ex,
+            &filters,
+            &p,
+            level,
+            step,
+            StopMove::Keep,
+            notifier,
+            &RETRY_DELAYS,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 type Book = (Vec<FuturesPosition>, Vec<(String, Vec<TriggerOrder>)>);
 
 async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<Book, String> {
@@ -1745,23 +1838,51 @@ async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<Book,
     Ok((positions, orders))
 }
 
-/// When the owner last got each kind of status message, so the updates
-/// stay few: one per hour, a warning at most every 30 minutes per pair, and
-/// one when a position opens or closes.
-#[derive(Default)]
+/// What the owner was last told about each open position, so status
+/// messages go out on events (opened, closed, SL or TP changed, a 1 % move,
+/// near SL or liquidation) and once per `WATCH_STATUS_MIN`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Seen {
+    short: bool,
+    mark: f64,
+    pnl: f64,
+    stop: Option<f64>,
+    target: Option<f64>,
+}
+
 struct StatusClock {
     hourly: u64,
-    open: BTreeSet<String>,
+    seen: std::collections::BTreeMap<String, Seen>,
     warned: Vec<(String, u64)>,
     started: bool,
 }
 
 static STATUS: Mutex<StatusClock> = Mutex::new(StatusClock {
     hourly: 0,
-    open: BTreeSet::new(),
+    seen: std::collections::BTreeMap::new(),
     warned: Vec::new(),
     started: false,
 });
+
+/// A move this large (percent of price) since the last message is news.
+const MOVE_EVENT_PCT: f64 = 1.0;
+
+/// The tightest stop and the nearest target on the closing side.
+fn stop_and_target(p: &FuturesPosition, orders: &[TriggerOrder]) -> (Option<f64>, Option<f64>) {
+    let short = p.is_short();
+    let closing = if short { Side::Buy } else { Side::Sell };
+    let pick = |kind: TriggerKind, low: bool| {
+        orders
+            .iter()
+            .filter(|o| o.kind == Some(kind) && o.side == closing)
+            .map(|o| o.trigger_price)
+            .reduce(|a, b| if low { a.min(b) } else { a.max(b) })
+    };
+    (
+        pick(TriggerKind::Stop, short),
+        pick(TriggerKind::TakeProfit, !short),
+    )
+}
 
 const HOUR_MS: u64 = 3_600_000;
 
@@ -1868,33 +1989,108 @@ fn status_updates(
 ) -> Vec<String> {
     let mut clock = STATUS.lock().unwrap_or_else(|e| e.into_inner());
     let none = Vec::new();
-    let lines: Vec<(String, String, bool)> = positions
-        .iter()
-        .map(|p| {
-            let list = orders
-                .iter()
-                .find(|(s, _)| s == &p.symbol)
-                .map_or(&none, |(_, l)| l);
-            let (text, danger) = status_lines(p, list);
-            (p.symbol.clone(), text, danger)
-        })
-        .collect();
-    let now_open: BTreeSet<String> = lines.iter().map(|(s, _, _)| s.clone()).collect();
     let mut out = Vec::new();
-    if clock.started {
-        for gone in clock.open.difference(&now_open) {
-            out.push(format!(
-                "\u{2705} *{}*-posisjonen er lukket",
-                gone.trim_end_matches("USDC")
-            ));
-        }
-        for (sym, text, _) in &lines {
-            if !clock.open.contains(sym) {
-                out.push(format!("\u{1f195} Ny posisjon\n{text}"));
+    let mut lines = Vec::new();
+    let mut now_seen = std::collections::BTreeMap::new();
+    for p in positions {
+        let list = orders
+            .iter()
+            .find(|(s, _)| s == &p.symbol)
+            .map_or(&none, |(_, l)| l);
+        let (text, danger) = status_lines(p, list);
+        let (stop, target) = stop_and_target(p, list);
+        let mark = p.mark_price;
+        let seen = Seen {
+            short: p.is_short(),
+            mark,
+            pnl: p.amount * (mark - p.entry_price),
+            stop,
+            target,
+        };
+        let coin = p.symbol.trim_end_matches("USDC");
+        let away = |l: f64| (l - mark).abs() / mark * 100.0;
+        let level = |l: Option<f64>| l.map_or("\u{2013}".to_string(), fmt_num);
+        match clock.seen.get(&p.symbol).copied().filter(|_| clock.started) {
+            None if clock.started => out.push(format!("\u{1f195} Ny posisjon\n{text}")),
+            None => {}
+            Some(old) => {
+                if old.stop != stop {
+                    let what = if old.stop.is_none() {
+                        "lagt inn"
+                    } else {
+                        "flyttet"
+                    };
+                    out.push(match stop {
+                        Some(sl) => format!(
+                            "\u{1f527} *{coin}* SL {what}\n{} \u{2192} {} ({:.1} % unna)",
+                            level(old.stop),
+                            fmt_num(sl),
+                            away(sl)
+                        ),
+                        None => format!("\u{26a0}\u{fe0f} *{coin}* SL fjernet"),
+                    });
+                }
+                if old.target != target {
+                    out.push(match target {
+                        Some(tp) => format!(
+                            "\u{1f3af} *{coin}* TP {}\n{} \u{2192} {} ({:.1} % unna)",
+                            if old.target.is_none() {
+                                "lagt inn"
+                            } else {
+                                "flyttet"
+                            },
+                            level(old.target),
+                            fmt_num(tp),
+                            away(tp)
+                        ),
+                        None => format!("\u{1f3af} *{coin}* TP fjernet"),
+                    });
+                }
+                let moved = (mark / old.mark - 1.0) * 100.0;
+                if moved.abs() >= MOVE_EVENT_PCT {
+                    let ours = (moved < 0.0) == seen.short;
+                    out.push(format!(
+                        "{} *{coin}* {:.1} % {}\nNå: {}\nPnL: `{:+.0}`",
+                        if ours { "\u{1f4c8}" } else { "\u{1f4c9}" },
+                        moved.abs(),
+                        if ours { "i din favør" } else { "mot deg" },
+                        fmt_num(mark),
+                        seen.pnl
+                    ));
+                } else {
+                    // Keep the reference price until a full step is made.
+                    now_seen.insert(
+                        p.symbol.clone(),
+                        Seen {
+                            mark: old.mark,
+                            ..seen
+                        },
+                    );
+                }
             }
         }
+        now_seen.entry(p.symbol.clone()).or_insert(seen);
+        lines.push((p.symbol.clone(), text, danger));
     }
-    let new_or_closed = !out.is_empty();
+    if clock.started {
+        for (sym, old) in clock
+            .seen
+            .iter()
+            .filter(|(s, _)| !now_seen.contains_key(*s))
+        {
+            out.push(format!(
+                "{} *{}* {} lukket\nResultat: ca. `{:+.0}` (siste pris før lukking)",
+                if old.pnl >= 0.0 {
+                    "\u{2705}"
+                } else {
+                    "\u{274c}"
+                },
+                sym.trim_end_matches("USDC"),
+                if old.short { "SHORT" } else { "LONG" },
+                old.pnl
+            ));
+        }
+    }
     clock
         .warned
         .retain(|(_, t)| now.saturating_sub(*t) < HOUR_MS / 2);
@@ -1906,13 +2102,12 @@ fn status_updates(
     }
     if !lines.is_empty()
         && (now.saturating_sub(clock.hourly) >= status_every_ms() || !clock.started)
-        && !new_or_closed
     {
         let all: Vec<&str> = lines.iter().map(|(_, t, _)| t.as_str()).collect();
         out.push(all.join("\n\n"));
         clock.hourly = now;
     }
-    clock.open = now_open;
+    clock.seen = now_seen;
     clock.started = true;
     out
 }
@@ -2307,6 +2502,60 @@ mod tests {
     }
 
     #[test]
+    fn stop_guard_goes_to_entry_at_three_and_keeps_half_from_six() {
+        let g = StopGuard {
+            breakeven_pct: 3.0,
+            keep_from_pct: 6.0,
+            keep_share: 0.5,
+        };
+        let mut short = position(-1.0); // entry 2000
+        short.mark_price = 1_960.0; // 2 %
+        assert_eq!(guard_level(&short, &g), None);
+        short.mark_price = 1_930.0; // 3.5 %
+        assert_eq!(guard_level(&short, &g), Some(2_000.0));
+        short.mark_price = 1_800.0; // 10 %: keep 100 of 200
+        assert_eq!(guard_level(&short, &g), Some(1_900.0));
+        let mut long = position(1.0);
+        long.mark_price = 2_200.0;
+        assert_eq!(guard_level(&long, &g), Some(2_100.0));
+        long.mark_price = 1_900.0;
+        assert_eq!(guard_level(&long, &g), None);
+    }
+
+    #[tokio::test]
+    async fn stop_guard_tightens_his_stop_and_never_opens_or_closes() {
+        let ex = Fake::default();
+        {
+            let mut p = ex.positions.lock().unwrap();
+            p.push(FuturesPosition {
+                symbol: "ETHUSDC".into(),
+                amount: -1.0,
+                entry_price: 2_000.0,
+                mark_price: 1_800.0,
+                liquidation_price: 2_400.0,
+            });
+        }
+        ex.triggers.lock().unwrap().push(TriggerOrder {
+            id: 7,
+            kind: Some(TriggerKind::Stop),
+            side: Side::Buy,
+            trigger_price: 2_100.0,
+            quantity: 0.5,
+        });
+        std::env::set_var("WATCH_BE_PCT", "3");
+        std::env::set_var("WATCH_KEEP_FROM_PCT", "6");
+        std::env::set_var("WATCH_KEEP_PCT", "50");
+        guard_stops(&ex, &quiet()).await.unwrap();
+        std::env::remove_var("WATCH_BE_PCT");
+        std::env::remove_var("WATCH_KEEP_FROM_PCT");
+        std::env::remove_var("WATCH_KEEP_PCT");
+        let stops = ex.triggers.lock().unwrap().clone();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].trigger_price, 1_900.0);
+        assert!(!ex.log().iter().any(|c| c.starts_with("market")));
+    }
+
+    #[test]
     fn trade_status_is_hourly_with_warnings_and_open_close_notes() {
         let pos = FuturesPosition {
             symbol: "BTCUSDC".into(),
@@ -2352,16 +2601,31 @@ mod tests {
             ..pos.clone()
         };
         let w = status_updates(t0 + 1_200_000, std::slice::from_ref(&near), &orders);
-        assert!(w.len() == 1 && w[0].contains("Nær SL"));
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("mot deg") && w[1].contains("Nær SL"));
         assert!(status_updates(t0 + 1_500_000, std::slice::from_ref(&near), &orders).is_empty());
-        // An hour after the first: the hourly status.
-        assert_eq!(
-            status_updates(t0 + HOUR_MS, std::slice::from_ref(&pos), &orders).len(),
-            1
+        // An hour after the first: the move back and the hourly status.
+        let h = status_updates(t0 + HOUR_MS, std::slice::from_ref(&pos), &orders);
+        assert!(h.len() == 2 && h[0].contains("i din favør"), "{h:?}");
+        // The stop moved by hand.
+        let moved = vec![(
+            "BTCUSDC".to_string(),
+            vec![TriggerOrder {
+                trigger_price: 48_000.0,
+                ..orders[0].1[0].clone()
+            }],
+        )];
+        let m = status_updates(t0 + HOUR_MS + 300_000, std::slice::from_ref(&pos), &moved);
+        assert!(
+            m.len() == 1 && m[0].contains("SL flyttet\n49400 \u{2192} 48000"),
+            "{m:?}"
         );
         // Closed.
         let c = status_updates(t0 + HOUR_MS + 600_000, &[], &orders);
-        assert!(c.len() == 1 && c[0].contains("lukket"));
+        assert!(
+            c.len() == 1 && c[0].contains("lukket") && c[0].contains("+105"),
+            "{c:?}"
+        );
         // Opened again.
         let o = status_updates(
             t0 + HOUR_MS + 1_200_000,
