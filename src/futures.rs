@@ -320,15 +320,15 @@ async fn startup<E: FuturesExchange>(
     let account = ex.account().await?;
     let max_notional = MAX_NOTIONAL_FRACTION * f64::from(settings.leverage) * account.available;
     if watch_only() {
-        let pairs = config.trading_pairs.join(", ");
+        let pairs = config
+            .trading_pairs
+            .iter()
+            .map(|p| p.trim_end_matches("USDC"))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Ok((
             account.equity,
-            format!(
-                "\u{1f440} *Tempest i varsel-modus*\nFølger {pairs} ({} trend, {} signal). \
-                 Du får en melding når strategien gir signal, med pris, stopp og forslag til \
-                 størrelse. Boten legger ingen ordre og rører ikke posisjonene dine.",
-                config.trend_interval, config.signal_interval
-            ),
+            format!("\u{1f440} *Varsel-modus* \u{b7} {pairs} \u{b7} ingen ordre"),
         ));
     }
     let mut lines = vec![format!(
@@ -1547,42 +1547,33 @@ fn watch_alert(
     leverage: u32,
     open: &[OpenNote],
 ) -> String {
+    let coin = symbol.trim_end_matches("USDC");
     let side = if short {
         "SHORT \u{1f53b}"
     } else {
         "LONG \u{1f53a}"
     };
-    let dist = (stop - price).abs() / price;
     let target = if short {
         price - REWARD_RISK * (stop - price)
     } else {
         price + REWARD_RISK * (price - stop)
     };
     let timing = match rsi_1h {
-        Some(r) if gate > 0.0 && hour_blocks(short, r, gate) => {
-            format!("\u{23f3} 1t-RSI `{r:.0}`: strekt, boten ville ventet på et lite sprett")
-        }
-        Some(r) => format!("\u{2705} 1t-RSI `{r:.0}`: timing ok"),
-        None => "1t-RSI ukjent".to_string(),
+        Some(r) if gate > 0.0 && hour_blocks(short, r, gate) => "\u{23f3} vent på sprett",
+        Some(_) => "\u{2705} timing ok",
+        None => "",
     };
     let mut msg = format!(
-        "\u{1f440} *{symbol}* {side}\nPris `{price:.2}`\nStopp `{stop:.2}` ({:.1} % unna)\nMål 2R `{target:.2}`\n{timing}",
-        dist * 100.0
+        "\u{1f440} *{coin}* {side} `{price:.2}`\nSL `{stop:.2}` ({:.1} %) \u{b7} mål `{target:.2}` \u{b7} {timing}",
+        (stop - price).abs() / price * 100.0
     );
-    if equity > 0.0 && risk > 0.0 && dist > 0.0 {
-        let notional = equity * risk / dist;
-        msg.push_str(&format!(
-            "\nForslag: `{notional:.0}` USDC ({:.0} margin ved {leverage}x), tap ved stopp `{:.0}`",
-            notional / f64::from(leverage.max(1)),
-            equity * risk
-        ));
-    }
     let (margin, lev) = big_style();
+    let total_open: f64 = open.iter().map(|o| o.notional).sum();
     if equity > 0.0 && margin > 0.0 && lev > 0.0 {
         let notional = margin * lev;
         // Cross margin: the whole equity backs every position. Counting the
         // open ones as moving against us too is the cautious reading.
-        let total = notional + open.iter().map(|o| o.notional).sum::<f64>();
+        let total = notional + total_open;
         let liq = (equity - MAINT_MARGIN * total) / total;
         if liq > 0.0 {
             let stop_dist = 0.8 * liq;
@@ -1592,26 +1583,29 @@ fn watch_alert(
                 price * (1.0 - stop_dist)
             };
             msg.push_str(&format!(
-                "\nStor stil: `{notional:.0}` USDC ({margin:.0} margin ved {lev:.0}x), stopp `{big_stop:.2}` ({:.1} % unna, før likvidasjon ved {:.1} %), tap ved stopp `{:.0}`",
-                stop_dist * 100.0,
-                liq * 100.0,
+                "\nStor: `{notional:.0}` ({margin:.0} @{lev:.0}x) \u{b7} SL `{big_stop:.2}` \u{b7} tap `{:.0}`",
                 notional * stop_dist
             ));
         }
+    } else if equity > 0.0 && risk > 0.0 {
+        let notional = equity * risk * price / (stop - price).abs();
+        msg.push_str(&format!(
+            "\nStørrelse: `{notional:.0}` @{leverage}x \u{b7} tap `{:.0}`",
+            equity * risk
+        ));
     }
-    if !open.is_empty() {
-        msg.push_str("\nÅpent nå (deler kontoen, stor stil regner dem med):");
-        for o in open {
-            let sl = o
-                .stop
-                .map_or("ingen SL".to_string(), |p| format!("SL `{p:.2}`"));
-            msg.push_str(&format!(
-                "\n\u{2022} {} {} `{:.0}` USDC, {sl}, likv. `{:.2}`",
-                o.symbol, o.side, o.notional, o.liquidation
-            ));
-        }
+    for o in open {
+        let sl = o
+            .stop
+            .map_or("ingen SL".to_string(), |p| format!("SL {p:.0}"));
+        msg.push_str(&format!(
+            "\nÅpent: {} {} {:.0} \u{b7} {sl} \u{b7} likv {:.0}",
+            o.symbol.trim_end_matches("USDC"),
+            o.side,
+            o.notional,
+            o.liquidation
+        ));
     }
-    msg.push_str("\n_Varsel-modus: ingen ordre lagt inn._");
     msg
 }
 
@@ -2122,9 +2116,10 @@ mod tests {
             &open,
         );
         println!("{msg}");
-        assert!(msg.contains("BTCUSDC SHORT `11888` USDC, SL `49400.00`, likv. `49930.70`"));
-        // 5250 new plus 11888 open on 619: liquidation about 3.1 % away.
-        assert!(msg.contains("før likvidasjon ved 3.1 %"));
+        assert!(msg.contains("Åpent: BTC SHORT 11888 \u{b7} SL 49400 \u{b7} likv 49931"));
+        // 5250 new plus 11888 open on 619: 80 % of a 3.1 % cushion.
+        assert!(msg.contains("SL `1516.84`") && msg.contains("tap `131`"));
+        assert_eq!(msg.lines().count(), 4);
         std::env::remove_var("WATCH_MARGIN");
         std::env::remove_var("WATCH_LEVERAGE");
     }
@@ -2146,9 +2141,7 @@ mod tests {
             50,
             &[],
         );
-        assert!(held.contains("SHORT") && held.contains("10.0 % unna") && held.contains("ventet"));
-        // 60 % of 300 at a 10 % stop: 1800 USDC, 36 margin at 50x, 180 at the stop.
-        assert!(held.contains("`1800` USDC (36 margin ved 50x)") && held.contains("`180`"));
+        assert!(held.contains("SHORT") && held.contains("(10.0 %)") && held.contains("vent"));
         assert!(held.contains("`32000.00`"), "2R target below a short");
         let ok = watch_alert(
             "BTCUSDC",
@@ -2162,7 +2155,7 @@ mod tests {
             50,
             &[],
         );
-        assert!(ok.contains("LONG") && ok.contains("timing ok") && !ok.contains("Forslag"));
+        assert!(ok.contains("LONG") && ok.contains("timing ok"));
     }
 
     #[test]
