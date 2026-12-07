@@ -45,7 +45,7 @@ gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
 at the mark (tightening only, so half of the best gain seen at the 5-minute polls).
 `TRAILING_STOP_ATR=2` (owner, 2026-11-20; 3 from 2026-11-19): no fixed target; the stop trails the
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
-`PAUSE_ENTRIES=true` and `TRADING_PAIRS=SOLUSDC` (owner, 2026-12-07 morning: the bot had stopped out his manual trade; parked so it manages none of the four pairs, restore both to start; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
+`WATCH_ONLY=true` (owner, 2026-12-07): the bot only watches the four pairs and sends a Telegram alert per signal candle; it places, moves and cancels nothing and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,

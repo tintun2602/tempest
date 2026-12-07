@@ -325,7 +325,9 @@ async fn startup<E: FuturesExchange>(
     )];
     for symbol in &config.trading_pairs {
         let filters = ex.filters(symbol).await?;
-        if let Err(e) = ex.set_leverage(symbol, settings.leverage).await {
+        if watch_only() {
+            // Watch mode touches nothing on the account, leverage included.
+        } else if let Err(e) = ex.set_leverage(symbol, settings.leverage).await {
             warn!(
                 "{symbol}: could not set leverage to {}x: {e}",
                 settings.leverage
@@ -359,6 +361,16 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
     params: &StrategyParams,
     wallet: Option<&mut Wallet<W>>,
 ) -> Result<(), String> {
+    if watch_only() {
+        for symbol in &config.trading_pairs {
+            match watch_symbol(ex, config, symbol, notifier, params).await {
+                Ok(()) => {}
+                Err(e) if is_rate_limited(&e) => return Err(e),
+                Err(e) => warn!("{symbol}: watch failed: {e}"),
+            }
+        }
+        return Ok(());
+    }
     let positions = ex.positions().await?;
     if std::env::var("FORCE_CLOSE").unwrap_or_default() == "true" {
         warn!("FORCE_CLOSE is set: closing every futures position");
@@ -1483,6 +1495,91 @@ fn hour_blocks(short: bool, rsi_1h: f64, limit: f64) -> bool {
 /// `PAUSE_ENTRIES=true`: the owner wants no new positions. Open ones are
 /// still managed (stop, break-even, trail, signal exit) and the wallet rules
 /// still run.
+/// `WATCH_ONLY=true` (owner, 2026-12-07): follow the pairs and send a
+/// Telegram alert when the strategy signals, but place, move and cancel
+/// nothing, so the owner's own trades on these pairs are left alone.
+fn watch_only() -> bool {
+    std::env::var("WATCH_ONLY")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// The signal candle each pair was last alerted for, so one signal sends
+/// one alert (a restart may send it once more).
+static ALERTED: Mutex<BTreeSet<(String, u64)>> = Mutex::new(BTreeSet::new());
+
+fn first_alert(symbol: &str, candle_close: u64) -> bool {
+    let mut seen = ALERTED.lock().unwrap_or_else(|e| e.into_inner());
+    seen.insert((symbol.to_string(), candle_close))
+}
+
+/// The alert text for an entry signal: side, price, the strategy's stop and
+/// how far it is, and whether the 1h timing rule would hold it back.
+fn watch_alert(
+    symbol: &str,
+    short: bool,
+    price: f64,
+    stop: f64,
+    rsi_1h: Option<f64>,
+    gate: f64,
+) -> String {
+    let side = if short { "SHORT" } else { "LONG" };
+    let dist = (stop - price).abs() / price * 100.0;
+    let timing = match rsi_1h {
+        Some(r) if gate > 0.0 && hour_blocks(short, r, gate) => {
+            format!("1h RSI `{r:.1}`: the bot would wait for a bounce first")
+        }
+        Some(r) => format!("1h RSI `{r:.1}`: timing ok"),
+        None => "1h RSI unknown".to_string(),
+    };
+    format!(
+        "\u{1f440} *{symbol}* {side} signal at `{price:.2}`\nStrategy stop `{stop:.2}` ({dist:.1} % away)\n{timing}\nWatch mode: no order placed."
+    )
+}
+
+async fn watch_symbol<E: FuturesExchange>(
+    ex: &E,
+    config: &Config,
+    symbol: &str,
+    notifier: &Notifier,
+    params: &StrategyParams,
+) -> Result<(), String> {
+    let (trend, signal) = closed_candles(ex, config, symbol).await?;
+    let Some(last) = signal.last() else {
+        return Ok(());
+    };
+    let Some(snap) = strategy::compute_indicators(&trend, &signal, last.close) else {
+        return Ok(());
+    };
+    let (short, stop) = match decide(config.strategy, None, &snap, &signal, params) {
+        Action::OpenLong { stop } => (false, stop),
+        Action::OpenShort { stop } => (true, stop),
+        _ => return Ok(()),
+    };
+    if !first_alert(symbol, last.close_time) {
+        return Ok(());
+    }
+    let mut hours = ex.klines(symbol, "1h", 100).await?;
+    let now = now_ms();
+    hours.retain(|c| c.close_time <= now);
+    let closes: Vec<f64> = hours.iter().map(|c| c.close).collect();
+    let rsi = crate::indicators::rsi(&closes, 14)
+        .last()
+        .copied()
+        .filter(|v| v.is_finite());
+    let msg = watch_alert(
+        symbol,
+        short,
+        snap.current_price,
+        stop,
+        rsi,
+        params.entry_rsi_1h,
+    );
+    info!("{msg}");
+    notifier.send(&msg).await;
+    Ok(())
+}
+
 fn entries_paused() -> bool {
     std::env::var("PAUSE_ENTRIES")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -1724,8 +1821,22 @@ mod tests {
     }
 
     #[test]
+    fn watch_mode_alerts_once_per_signal_candle() {
+        assert!(first_alert("TESTUSDC", 1));
+        assert!(!first_alert("TESTUSDC", 1));
+        assert!(first_alert("TESTUSDC", 2));
+        let held = watch_alert("BTCUSDC", true, 40_000.0, 44_000.0, Some(20.0), 25.0);
+        assert!(held.contains("SHORT") && held.contains("10.0 % away") && held.contains("wait"));
+        let ok = watch_alert("BTCUSDC", false, 50_000.0, 47_500.0, Some(60.0), 25.0);
+        assert!(ok.contains("LONG") && ok.contains("timing ok"));
+    }
+
+    #[test]
     fn keep_profit_keeps_half_of_the_gain_from_fifty_roi() {
-        let rule = KeepProfit { keep: 0.5, from_roi: 50.0 };
+        let rule = KeepProfit {
+            keep: 0.5,
+            from_roi: 50.0,
+        };
         let mut short = position(-1.0);
         // 2 % down at 20x is 40 % ROI: not yet.
         short.mark_price = 1_960.0;
@@ -1738,7 +1849,10 @@ mod tests {
         assert_eq!(keep_level(&long, 20.0, &rule), Some(2_050.0));
         long.mark_price = 1_900.0;
         assert_eq!(keep_level(&long, 20.0, &rule), None);
-        let off = KeepProfit { keep: 0.0, from_roi: 50.0 };
+        let off = KeepProfit {
+            keep: 0.0,
+            from_roi: 50.0,
+        };
         assert_eq!(keep_level(&long, 20.0, &off), None);
     }
 
