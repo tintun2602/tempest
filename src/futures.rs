@@ -376,6 +376,12 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
     wallet: Option<&mut Wallet<W>>,
 ) -> Result<(), String> {
     if watch_only() {
+        if let Err(e) = pyramid(ex, notifier).await {
+            if e.contains(NO_STOP) || is_rate_limited(&e) {
+                return Err(e);
+            }
+            warn!("pyramid: {e}");
+        }
         if let Err(e) = guard_stops(ex, notifier).await {
             if e.contains(NO_STOP) || is_rate_limited(&e) {
                 return Err(e);
@@ -1816,6 +1822,203 @@ async fn guard_stops<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<
     Ok(())
 }
 
+/// Scaling into the owner's winners (owner, 2026-12-07, «gjør det du
+/// anbefaler»): each time a position has gone `WATCH_PYRAMID_STEP_PCT` further
+/// his way since its entry or the last add, the bot adds to it at market,
+/// `WATCH_PYRAMID_SHARE` of the most the account carries with liquidation at
+/// least `WATCH_PYRAMID_LIQ_PCT` away, at most `WATCH_PYRAMID_MAX` times, and
+/// moves the stop to the new average entry so the whole position cannot end
+/// in a loss. Never against him, never a new position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pyramid {
+    step_pct: f64,
+    max_adds: u32,
+    share: f64,
+    liq_pct: f64,
+}
+
+impl Pyramid {
+    fn from_env() -> Option<Self> {
+        let get = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        Some(Self {
+            step_pct: get("WATCH_PYRAMID_STEP_PCT")?,
+            max_adds: get("WATCH_PYRAMID_MAX")? as u32,
+            share: get("WATCH_PYRAMID_SHARE").unwrap_or(0.5).min(1.0),
+            liq_pct: get("WATCH_PYRAMID_LIQ_PCT").unwrap_or(5.0),
+        })
+    }
+}
+
+/// The largest add (USDC notional, in steps of 50) at `mark` that keeps a
+/// cross-margin liquidation at least `liq_pct` beyond the mark and beyond the
+/// new average entry, with `equity` (unrealised P&L included) behind it.
+fn max_add(short: bool, qty: f64, entry: f64, mark: f64, equity: f64, liq_pct: f64) -> f64 {
+    let mut best = 0.0;
+    let mut add = 50.0;
+    while add <= 1_000_000.0 {
+        let dq = add / mark;
+        let total = qty + dq;
+        let avg = (qty * entry + dq * mark) / total;
+        let cushion = (equity - MAINT_MARGIN * total * mark) / total;
+        let liq = if short {
+            mark + cushion
+        } else {
+            mark - cushion
+        };
+        let room = if short {
+            liq / mark - 1.0
+        } else {
+            1.0 - liq / mark
+        } * 100.0;
+        let beyond_avg = if short { liq > avg } else { liq < avg };
+        if cushion <= 0.0 || room < liq_pct || !beyond_avg {
+            break;
+        }
+        best = add;
+        add += 50.0;
+    }
+    best
+}
+
+const PYRAMID_FILE: &str = "pyramid-state.txt";
+
+/// `SYMBOL SIDE adds reference_price` per position, so a restart neither
+/// forgets an add nor repeats one.
+fn pyramid_state(file: &std::path::Path) -> Vec<(String, String, u32, f64)> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((
+                it.next()?.to_string(),
+                it.next()?.to_string(),
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+fn save_pyramid_state(file: &std::path::Path, rows: &[(String, String, u32, f64)]) {
+    let text: String = rows
+        .iter()
+        .map(|(s, d, n, r)| format!("{s} {d} {n} {r}\n"))
+        .collect();
+    if let Err(e) = std::fs::write(file, text) {
+        warn!("{}: {e}", file.display());
+    }
+}
+
+async fn pyramid<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), String> {
+    let Some(rule) = Pyramid::from_env() else {
+        return Ok(());
+    };
+    let file = crate::risk::state_dir_from_env().join(PYRAMID_FILE);
+    let positions: Vec<FuturesPosition> = ex
+        .positions()
+        .await?
+        .into_iter()
+        .filter(|p| p.amount != 0.0)
+        .collect();
+    let mut rows = pyramid_state(&file);
+    // Forget positions that are gone or turned around.
+    rows.retain(|(s, d, _, _)| {
+        positions
+            .iter()
+            .any(|p| &p.symbol == s && (if p.is_short() { "SHORT" } else { "LONG" }) == d)
+    });
+    for p in &positions {
+        let short = p.is_short();
+        let dir = if short { "SHORT" } else { "LONG" };
+        let i = match rows
+            .iter()
+            .position(|(s, d, _, _)| s == &p.symbol && d == dir)
+        {
+            Some(i) => i,
+            None => {
+                rows.push((p.symbol.clone(), dir.to_string(), 0, p.entry_price));
+                rows.len() - 1
+            }
+        };
+        let (adds, reference) = (rows[i].2, rows[i].3);
+        let moved = if short {
+            1.0 - p.mark_price / reference
+        } else {
+            p.mark_price / reference - 1.0
+        } * 100.0;
+        if adds >= rule.max_adds || moved < rule.step_pct || p.mark_price <= 0.0 {
+            continue;
+        }
+        // Whatever happens next, this step is used: no retry every cycle.
+        rows[i].2 = adds + 1;
+        rows[i].3 = p.mark_price;
+        save_pyramid_state(&file, &rows);
+        let equity = ex.account().await?.equity;
+        let qty = p.amount.abs();
+        let add = rule.share
+            * max_add(
+                short,
+                qty,
+                p.entry_price,
+                p.mark_price,
+                equity,
+                rule.liq_pct,
+            );
+        let filters = ex.filters(&p.symbol).await?;
+        let dq = filters.round_quantity(add / p.mark_price);
+        if dq <= 0.0 || filters.check_order(dq, p.mark_price).is_err() {
+            info!("{}: no room to add ({add:.0} USDC)", p.symbol);
+            continue;
+        }
+        let side = if short { Side::Sell } else { Side::Buy };
+        let fill = ex.market_order(&p.symbol, side, dq, false).await?;
+        let price = if fill.average_price > 0.0 {
+            fill.average_price
+        } else {
+            p.mark_price
+        };
+        let total = qty + dq;
+        let avg = (qty * p.entry_price + dq * price) / total;
+        let grown = FuturesPosition {
+            amount: if short { -total } else { total },
+            entry_price: avg,
+            mark_price: p.mark_price,
+            ..p.clone()
+        };
+        let coin = p.symbol.trim_end_matches("USDC");
+        notifier
+            .send(&format!(
+                "\u{2795} *{coin}* påfyll {}/{}\n+{:.0} USDC {dir} på {}\nPosisjon: {:.0} USDC\nSnitt: {}\nSL flyttes til snittet",
+                adds + 1,
+                rule.max_adds,
+                dq * price,
+                fmt_num(price),
+                total * p.mark_price,
+                fmt_num(avg)
+            ))
+            .await;
+        move_stop(
+            ex,
+            &filters,
+            &grown,
+            avg,
+            0.0,
+            StopMove::Keep,
+            notifier,
+            &RETRY_DELAYS,
+        )
+        .await?;
+    }
+    save_pyramid_state(&file, &rows);
+    Ok(())
+}
+
 type Book = (Vec<FuturesPosition>, Vec<(String, Vec<TriggerOrder>)>);
 
 async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<Book, String> {
@@ -2499,6 +2702,63 @@ mod tests {
         assert_eq!(msg.lines().count(), 4);
         std::env::remove_var("WATCH_MARGIN");
         std::env::remove_var("WATCH_LEVERAGE");
+    }
+
+    #[test]
+    fn max_add_matches_the_worked_example() {
+        // His BTC short at the first step (5 % down): about 10 700 USDC.
+        let a = max_add(true, 0.249, 47_798.55, 45_409.0, 1_211.0, 5.0);
+        assert!((10_500.0..=10_800.0).contains(&a), "{a}");
+        // No equity to spare: nothing.
+        assert_eq!(max_add(true, 0.249, 47_798.55, 45_409.0, 300.0, 5.0), 0.0);
+    }
+
+    #[tokio::test]
+    async fn pyramid_adds_once_per_step_and_moves_the_stop_to_the_average() {
+        let dir = std::env::temp_dir().join(format!("pyr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(PYRAMID_FILE);
+        let _ = std::fs::remove_file(&file);
+        let ex = Fake::default();
+        ex.positions.lock().unwrap().push(FuturesPosition {
+            symbol: "ETHUSDC".into(),
+            amount: -0.1,
+            entry_price: 2_000.0,
+            mark_price: 1_880.0,
+            liquidation_price: 3_000.0,
+        });
+        ex.triggers.lock().unwrap().push(TriggerOrder {
+            id: 9,
+            kind: Some(TriggerKind::Stop),
+            side: Side::Buy,
+            trigger_price: 2_100.0,
+            quantity: 0.1,
+        });
+        *ex.account_after.lock().unwrap() = Some(FuturesAccount {
+            equity: 120.0,
+            available: 100.0,
+        });
+        std::env::set_var("STATE_DIR", &dir);
+        std::env::set_var("WATCH_PYRAMID_STEP_PCT", "5");
+        std::env::set_var("WATCH_PYRAMID_MAX", "3");
+        pyramid(&ex, &quiet()).await.unwrap();
+        // Same price again: the step is used, no second add.
+        pyramid(&ex, &quiet()).await.unwrap();
+        std::env::remove_var("WATCH_PYRAMID_STEP_PCT");
+        std::env::remove_var("WATCH_PYRAMID_MAX");
+        std::env::remove_var("STATE_DIR");
+        let sells = ex
+            .log()
+            .iter()
+            .filter(|c| c.starts_with("market SELL"))
+            .count();
+        assert_eq!(sells, 1, "{:?}", ex.log());
+        let stops = ex.triggers.lock().unwrap().clone();
+        assert_eq!(stops.len(), 1);
+        assert!(stops[0].trigger_price > 1_880.0 && stops[0].trigger_price < 2_000.0);
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .starts_with("ETHUSDC SHORT 1 1880"));
     }
 
     #[test]
