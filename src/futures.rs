@@ -318,6 +318,18 @@ async fn startup<E: FuturesExchange>(
     }
     let account = ex.account().await?;
     let max_notional = MAX_NOTIONAL_FRACTION * f64::from(settings.leverage) * account.available;
+    if watch_only() {
+        let pairs = config.trading_pairs.join(", ");
+        return Ok((
+            account.equity,
+            format!(
+                "\u{1f440} *Tempest i varsel-modus*\nFølger {pairs} ({} trend, {} signal). \
+                 Du får en melding når strategien gir signal, med pris, stopp og forslag til \
+                 størrelse. Boten legger ingen ordre og rører ikke posisjonene dine.",
+                config.trend_interval, config.signal_interval
+            ),
+        ));
+    }
     let mut lines = vec![format!(
         "\u{1f680} *Tempest futures started*\nEquity `{:.2}` (`{:.2}` available) \u{b7} {}x \u{b7} \
          most per position `{max_notional:.2}`",
@@ -363,7 +375,7 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
 ) -> Result<(), String> {
     if watch_only() {
         for symbol in &config.trading_pairs {
-            match watch_symbol(ex, config, symbol, notifier, params).await {
+            match watch_symbol(ex, config, leverage, symbol, notifier, params).await {
                 Ok(()) => {}
                 Err(e) if is_rate_limited(&e) => return Err(e),
                 Err(e) => warn!("{symbol}: watch failed: {e}"),
@@ -1515,6 +1527,7 @@ fn first_alert(symbol: &str, candle_close: u64) -> bool {
 
 /// The alert text for an entry signal: side, price, the strategy's stop and
 /// how far it is, and whether the 1h timing rule would hold it back.
+#[allow(clippy::too_many_arguments)]
 fn watch_alert(
     symbol: &str,
     short: bool,
@@ -1522,24 +1535,48 @@ fn watch_alert(
     stop: f64,
     rsi_1h: Option<f64>,
     gate: f64,
+    equity: f64,
+    risk: f64,
+    leverage: u32,
 ) -> String {
-    let side = if short { "SHORT" } else { "LONG" };
-    let dist = (stop - price).abs() / price * 100.0;
+    let side = if short {
+        "SHORT \u{1f53b}"
+    } else {
+        "LONG \u{1f53a}"
+    };
+    let dist = (stop - price).abs() / price;
+    let target = if short {
+        price - REWARD_RISK * (stop - price)
+    } else {
+        price + REWARD_RISK * (price - stop)
+    };
     let timing = match rsi_1h {
         Some(r) if gate > 0.0 && hour_blocks(short, r, gate) => {
-            format!("1h RSI `{r:.1}`: the bot would wait for a bounce first")
+            format!("\u{23f3} 1t-RSI `{r:.0}`: strekt, boten ville ventet på et lite sprett")
         }
-        Some(r) => format!("1h RSI `{r:.1}`: timing ok"),
-        None => "1h RSI unknown".to_string(),
+        Some(r) => format!("\u{2705} 1t-RSI `{r:.0}`: timing ok"),
+        None => "1t-RSI ukjent".to_string(),
     };
-    format!(
-        "\u{1f440} *{symbol}* {side} signal at `{price:.2}`\nStrategy stop `{stop:.2}` ({dist:.1} % away)\n{timing}\nWatch mode: no order placed."
-    )
+    let mut msg = format!(
+        "\u{1f440} *{symbol}* {side}\nPris `{price:.2}`\nStopp `{stop:.2}` ({:.1} % unna)\nMål 2R `{target:.2}`\n{timing}",
+        dist * 100.0
+    );
+    if equity > 0.0 && risk > 0.0 && dist > 0.0 {
+        let notional = equity * risk / dist;
+        msg.push_str(&format!(
+            "\nForslag: `{notional:.0}` USDC ({:.0} margin ved {leverage}x), tap ved stopp `{:.0}`",
+            notional / f64::from(leverage.max(1)),
+            equity * risk
+        ));
+    }
+    msg.push_str("\n_Varsel-modus: ingen ordre lagt inn._");
+    msg
 }
 
 async fn watch_symbol<E: FuturesExchange>(
     ex: &E,
     config: &Config,
+    leverage: u32,
     symbol: &str,
     notifier: &Notifier,
     params: &StrategyParams,
@@ -1567,6 +1604,12 @@ async fn watch_symbol<E: FuturesExchange>(
         .last()
         .copied()
         .filter(|v| v.is_finite());
+    let equity = ex.account().await.map_or(0.0, |a| a.equity);
+    let risk = risk_for_equity(
+        equity,
+        config.risk_per_trade,
+        &parse_risk_steps(&std::env::var("RISK_STEPS").unwrap_or_default()),
+    );
     let msg = watch_alert(
         symbol,
         short,
@@ -1574,6 +1617,9 @@ async fn watch_symbol<E: FuturesExchange>(
         stop,
         rsi,
         params.entry_rsi_1h,
+        equity,
+        risk,
+        leverage,
     );
     info!("{msg}");
     notifier.send(&msg).await;
@@ -1825,10 +1871,33 @@ mod tests {
         assert!(first_alert("TESTUSDC", 1));
         assert!(!first_alert("TESTUSDC", 1));
         assert!(first_alert("TESTUSDC", 2));
-        let held = watch_alert("BTCUSDC", true, 40_000.0, 44_000.0, Some(20.0), 25.0);
-        assert!(held.contains("SHORT") && held.contains("10.0 % away") && held.contains("wait"));
-        let ok = watch_alert("BTCUSDC", false, 50_000.0, 47_500.0, Some(60.0), 25.0);
-        assert!(ok.contains("LONG") && ok.contains("timing ok"));
+        let held = watch_alert(
+            "BTCUSDC",
+            true,
+            40_000.0,
+            44_000.0,
+            Some(20.0),
+            25.0,
+            300.0,
+            0.6,
+            50,
+        );
+        assert!(held.contains("SHORT") && held.contains("10.0 % unna") && held.contains("ventet"));
+        // 60 % of 300 at a 10 % stop: 1800 USDC, 36 margin at 50x, 180 at the stop.
+        assert!(held.contains("`1800` USDC (36 margin ved 50x)") && held.contains("`180`"));
+        assert!(held.contains("`32000.00`"), "2R target below a short");
+        let ok = watch_alert(
+            "BTCUSDC",
+            false,
+            50_000.0,
+            47_500.0,
+            Some(60.0),
+            25.0,
+            0.0,
+            0.6,
+            50,
+        );
+        assert!(ok.contains("LONG") && ok.contains("timing ok") && !ok.contains("Forslag"));
     }
 
     #[test]
