@@ -1545,6 +1545,7 @@ fn watch_alert(
     equity: f64,
     risk: f64,
     leverage: u32,
+    open: &[OpenNote],
 ) -> String {
     let side = if short {
         "SHORT \u{1f53b}"
@@ -1579,8 +1580,10 @@ fn watch_alert(
     let (margin, lev) = big_style();
     if equity > 0.0 && margin > 0.0 && lev > 0.0 {
         let notional = margin * lev;
-        // Cross margin: the whole equity backs the position.
-        let liq = (equity - MAINT_MARGIN * notional) / notional;
+        // Cross margin: the whole equity backs every position. Counting the
+        // open ones as moving against us too is the cautious reading.
+        let total = notional + open.iter().map(|o| o.notional).sum::<f64>();
+        let liq = (equity - MAINT_MARGIN * total) / total;
         if liq > 0.0 {
             let stop_dist = 0.8 * liq;
             let big_stop = if short {
@@ -1596,8 +1599,57 @@ fn watch_alert(
             ));
         }
     }
+    if !open.is_empty() {
+        msg.push_str("\nÅpent nå (deler kontoen, stor stil regner dem med):");
+        for o in open {
+            let sl = o
+                .stop
+                .map_or("ingen SL".to_string(), |p| format!("SL `{p:.2}`"));
+            msg.push_str(&format!(
+                "\n\u{2022} {} {} `{:.0}` USDC, {sl}, likv. `{:.2}`",
+                o.symbol, o.side, o.notional, o.liquidation
+            ));
+        }
+    }
     msg.push_str("\n_Varsel-modus: ingen ordre lagt inn._");
     msg
+}
+
+/// One of the owner's open positions, as an alert lists it.
+#[derive(Debug, Clone, PartialEq)]
+struct OpenNote {
+    symbol: String,
+    side: &'static str,
+    notional: f64,
+    stop: Option<f64>,
+    liquidation: f64,
+}
+
+async fn open_notes<E: FuturesExchange>(ex: &E) -> Result<Vec<OpenNote>, String> {
+    let mut notes = Vec::new();
+    for p in ex
+        .positions()
+        .await?
+        .into_iter()
+        .filter(|p| p.amount != 0.0)
+    {
+        let closing = if p.is_short() { Side::Buy } else { Side::Sell };
+        let stop = ex
+            .trigger_orders(&p.symbol)
+            .await?
+            .into_iter()
+            .filter(|o| o.kind == Some(TriggerKind::Stop) && o.side == closing)
+            .map(|o| o.trigger_price)
+            .reduce(|a, b| if p.is_short() { a.min(b) } else { a.max(b) });
+        notes.push(OpenNote {
+            side: if p.is_short() { "SHORT" } else { "LONG" },
+            notional: p.amount.abs() * p.mark_price,
+            stop,
+            liquidation: p.liquidation_price,
+            symbol: p.symbol,
+        });
+    }
+    Ok(notes)
 }
 
 /// `WATCH_MARGIN` and `WATCH_LEVERAGE` (owner, 2026-12-07: «go big»): the
@@ -1660,6 +1712,7 @@ async fn watch_symbol<E: FuturesExchange>(
         equity,
         risk,
         leverage,
+        &open_notes(ex).await.unwrap_or_default(),
     );
     info!("{msg}");
     notifier.send(&msg).await;
@@ -2046,6 +2099,37 @@ mod tests {
     }
 
     #[test]
+    fn watch_alert_counts_the_positions_already_open() {
+        std::env::set_var("WATCH_MARGIN", "150");
+        std::env::set_var("WATCH_LEVERAGE", "35");
+        let open = [OpenNote {
+            symbol: "BTCUSDC".into(),
+            side: "SHORT",
+            notional: 11_888.0,
+            stop: Some(49_400.0),
+            liquidation: 49_930.7,
+        }];
+        let msg = watch_alert(
+            "ETHUSDC",
+            true,
+            1_480.0,
+            1_700.0,
+            Some(41.0),
+            25.0,
+            619.0,
+            0.6,
+            50,
+            &open,
+        );
+        println!("{msg}");
+        assert!(msg.contains("BTCUSDC SHORT `11888` USDC, SL `49400.00`, likv. `49930.70`"));
+        // 5250 new plus 11888 open on 619: liquidation about 3.1 % away.
+        assert!(msg.contains("før likvidasjon ved 3.1 %"));
+        std::env::remove_var("WATCH_MARGIN");
+        std::env::remove_var("WATCH_LEVERAGE");
+    }
+
+    #[test]
     fn watch_mode_alerts_once_per_signal_candle() {
         assert!(first_alert("TESTUSDC", 1));
         assert!(!first_alert("TESTUSDC", 1));
@@ -2060,6 +2144,7 @@ mod tests {
             300.0,
             0.6,
             50,
+            &[],
         );
         assert!(held.contains("SHORT") && held.contains("10.0 % unna") && held.contains("ventet"));
         // 60 % of 300 at a 10 % stop: 1800 USDC, 36 margin at 50x, 180 at the stop.
@@ -2075,6 +2160,7 @@ mod tests {
             0.0,
             0.6,
             50,
+            &[],
         );
         assert!(ok.contains("LONG") && ok.contains("timing ok") && !ok.contains("Forslag"));
     }
