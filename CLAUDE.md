@@ -36,21 +36,21 @@ asks.
 
 In git, `deploy/hetzner/settings.env` (wins over bot.env; change by pushing):
 `TRADING_PAIRS` = BTC, ETH, BNB, XRP (owner, 2026-11-14 evening; the lab's
-ten pairs before that, so its numbers are not confirmed for these four), `MAX_OPEN_POSITIONS=3` (owner, 2026-11-20; two from 2026-11-14 evening),
+ten pairs before that, so its numbers are not confirmed for these four), `MAX_OPEN_POSITIONS=2` (owner, 2026-12-07; 3 from 2026-11-20),
 `TREND_INTERVAL=1d`, `SIGNAL_INTERVAL=4h` (owner, 2026-11-07). Each position
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
-`BREAKEVEN_ROI_PCT=50`: at +50 % on margin the stop moves to the entry
-(owner, 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
-`KEEP_PROFIT_PCT=50`, `KEEP_FROM_ROI_PCT=50` (owner, 2026-12-05): from +50 % ROI the stop keeps half of the gain
+`BREAKEVEN_ROI_PCT=125`: at +125 % on margin (2.5 % at 50x) the stop moves to the entry
+(owner, 2026-12-07 with 50x; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
+`KEEP_PROFIT_PCT=50`, `KEEP_FROM_ROI_PCT=125` (owner, 2026-12-05; 125 = 2.5 % at 50x from 2026-12-07): from that ROI the stop keeps half of the gain
 at the mark (tightening only, so half of the best gain seen at the 5-minute polls).
 `TRAILING_STOP_ATR=2` (owner, 2026-11-20; 3 from 2026-11-19): no fixed target; the stop trails the
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
-`PAUSE_ENTRIES=true` (owner, 2026-12-06; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
+`PAUSE_ENTRIES=false` (owner, 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
 no long while it is over 75.
-`RISK_PER_TRADE_PCT=40` with `RISK_STEPS=1000:35,2500:30,5000:25,10000:20` (owner, 2026-11-21: lower risk
+`LEVERAGE=50` in settings.env (owner, 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=60` (owner, 2026-12-07; 40 before) with `RISK_STEPS=1000:35,2500:30,5000:25,10000:20` (owner, 2026-11-21: lower risk
 as the futures equity grows; 30 from 2026-11-14 evening, 20 earlier that day; was 80, which the margin cap held
 at about 58 % of equity per stop).
 
@@ -71,7 +71,7 @@ and is kept in `wallet-state.json` (a new stake restarts it). It clashes with
 combine with `TOPUP_*`.
 
 In `/etc/tempest/bot.env` on the server: `MARKET=futures`,
-`STRATEGY=breakout`, `POLL_INTERVAL_SECONDS=300`, `LEVERAGE=20`,
+`STRATEGY=breakout`, `POLL_INTERVAL_SECONDS=300`, `LEVERAGE=20` (overridden by settings.env),
 `DAILY_DRAWDOWN_PCT=50`, secrets. Account ~75 USDC.
 Binance key `jmy1…` is IP-restricted to the server, futures on, withdrawals
 off.
