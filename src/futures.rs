@@ -212,7 +212,8 @@ pub async fn run(config: &Config) {
             state,
         }
     });
-    if let Some(line) = half_out_line {
+    // In watch mode the wallet rule does nothing, so it stays out of Telegram.
+    if let Some(line) = half_out_line.filter(|_| !watch_only()) {
         notifier.send(&format!("\u{1f4b0} {line}")).await;
     }
     let mut rate_limited_cycles = 0u32;
