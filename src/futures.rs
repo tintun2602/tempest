@@ -1569,8 +1569,41 @@ fn watch_alert(
             equity * risk
         ));
     }
+    let (margin, lev) = big_style();
+    if equity > 0.0 && margin > 0.0 && lev > 0.0 {
+        let notional = margin * lev;
+        // Cross margin: the whole equity backs the position.
+        let liq = (equity - MAINT_MARGIN * notional) / notional;
+        if liq > 0.0 {
+            let stop_dist = 0.8 * liq;
+            let big_stop = if short {
+                price * (1.0 + stop_dist)
+            } else {
+                price * (1.0 - stop_dist)
+            };
+            msg.push_str(&format!(
+                "\nStor stil: `{notional:.0}` USDC ({margin:.0} margin ved {lev:.0}x), stopp `{big_stop:.2}` ({:.1} % unna, før likvidasjon ved {:.1} %), tap ved stopp `{:.0}`",
+                stop_dist * 100.0,
+                liq * 100.0,
+                notional * stop_dist
+            ));
+        }
+    }
     msg.push_str("\n_Varsel-modus: ingen ordre lagt inn._");
     msg
+}
+
+/// `WATCH_MARGIN` and `WATCH_LEVERAGE` (owner, 2026-12-07: «go big»): the
+/// owner's own sizing, shown beside the strategy's. Off when either is 0.
+fn big_style() -> (f64, f64) {
+    let get = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    };
+    (get("WATCH_MARGIN"), get("WATCH_LEVERAGE"))
 }
 
 async fn watch_symbol<E: FuturesExchange>(
