@@ -1985,6 +1985,18 @@ async fn pyramid<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), 
         };
         let total = qty + dq;
         let avg = (qty * p.entry_price + dq * price) / total;
+        // The stop keeps `WATCH_KEEP_PCT` of the gain already made before this
+        // add (half by default), so adding never puts that gain at risk in full.
+        let before = qty * (p.entry_price - p.mark_price).abs();
+        let keep_share = StopGuard::from_env().keep_share;
+        let keep = if keep_share > 0.0 { keep_share } else { 0.5 };
+        let locked = keep * before / total;
+        let wanted = if short { avg - locked } else { avg + locked };
+        let stop_level = if (short && wanted > p.mark_price) || (!short && wanted < p.mark_price) {
+            wanted
+        } else {
+            avg
+        };
         let grown = FuturesPosition {
             amount: if short { -total } else { total },
             entry_price: avg,
@@ -1994,20 +2006,22 @@ async fn pyramid<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), 
         let coin = p.symbol.trim_end_matches("USDC");
         notifier
             .send(&format!(
-                "\u{2795} *{coin}* påfyll {}/{}\n+{:.0} USDC {dir} på {}\nPosisjon: {:.0} USDC\nSnitt: {}\nSL flyttes til snittet",
+                "\u{2795} *{coin}* påfyll {}/{}\n+{:.0} USDC {dir} på {}\nPosisjon: {:.0} USDC\nSnitt: {}\nSL: {} (sikrer ca. {:+.0})",
                 adds + 1,
                 rule.max_adds,
                 dq * price,
                 fmt_num(price),
                 total * p.mark_price,
-                fmt_num(avg)
+                fmt_num(avg),
+                fmt_num(stop_level),
+                total * (stop_level - avg).abs()
             ))
             .await;
         move_stop(
             ex,
             &filters,
             &grown,
-            avg,
+            stop_level,
             0.0,
             StopMove::Keep,
             notifier,
@@ -2755,7 +2769,11 @@ mod tests {
         assert_eq!(sells, 1, "{:?}", ex.log());
         let stops = ex.triggers.lock().unwrap().clone();
         assert_eq!(stops.len(), 1);
-        assert!(stops[0].trigger_price > 1_880.0 && stops[0].trigger_price < 2_000.0);
+        // Half of the 12 already made is kept: the stop sits below the average.
+        assert!(
+            stops[0].trigger_price > 1_880.0 && stops[0].trigger_price < 1_960.0,
+            "{stops:?}"
+        );
         assert!(std::fs::read_to_string(&file)
             .unwrap()
             .starts_with("ETHUSDC SHORT 1 1880"));
