@@ -1780,20 +1780,26 @@ fn fmt_num(x: f64) -> String {
 fn status_lines(p: &FuturesPosition, orders: &[TriggerOrder]) -> (String, bool) {
     let short = p.is_short();
     let closing = if short { Side::Buy } else { Side::Sell };
-    let pick = |kind| {
-        orders
+    let qty = p.amount.abs();
+    let stops: Vec<&TriggerOrder> = orders
+        .iter()
+        .filter(|o| o.kind == Some(TriggerKind::Stop) && o.side == closing)
+        .collect();
+    let stop =
+        stops
             .iter()
-            .filter(|o| o.kind == Some(kind) && o.side == closing)
             .map(|o| o.trigger_price)
-            .reduce(|a, b| {
-                if short == (kind == TriggerKind::Stop) {
-                    a.min(b)
-                } else {
-                    a.max(b)
-                }
-            })
-    };
-    let (stop, target) = (pick(TriggerKind::Stop), pick(TriggerKind::TakeProfit));
+            .reduce(|a, b| if short { a.min(b) } else { a.max(b) });
+    let covered: f64 = stops
+        .iter()
+        .map(|o| if o.quantity > 0.0 { o.quantity } else { qty })
+        .sum::<f64>()
+        .min(qty);
+    let target = orders
+        .iter()
+        .filter(|o| o.kind == Some(TriggerKind::TakeProfit) && o.side == closing)
+        .map(|o| o.trigger_price)
+        .reduce(|a, b| if short { a.max(b) } else { a.min(b) });
     let mark = p.mark_price;
     let away = |level: f64| (level - mark).abs() / mark * 100.0;
     let pnl = p.amount * (mark - p.entry_price);
@@ -1804,37 +1810,43 @@ fn status_lines(p: &FuturesPosition, orders: &[TriggerOrder]) -> (String, bool) 
     } * 100.0;
     let coin = p.symbol.trim_end_matches("USDC");
     let mut danger = stop.is_none();
-    let sl = match stop {
-        Some(s) => {
-            danger |= away(s) < 1.0;
-            format!("SL {} ({:.1} %)", fmt_num(s), away(s))
-        }
-        None => "\u{26a0}\u{fe0f} ingen SL".to_string(),
-    };
-    let tp = target.map_or("TP \u{2013}".to_string(), |t| {
-        format!("TP {} ({:.1} %)", fmt_num(t), away(t))
-    });
-    let liq = if p.liquidation_price > 0.0 {
-        danger |= away(p.liquidation_price) < 2.0;
+    let mut lines = vec![
         format!(
-            " \u{b7} likv {} ({:.1} %)",
+            "{} *{coin}* {}",
+            if pnl >= 0.0 { "\u{1f7e2}" } else { "\u{1f534}" },
+            if short { "SHORT" } else { "LONG" }
+        ),
+        format!("Størrelse: {:.0} USDC", qty * mark),
+        format!("Inn: {}", fmt_num(p.entry_price)),
+        format!("Nå: {}", fmt_num(mark)),
+        format!("PnL: `{pnl:+.0}` ({pct:+.1} %)"),
+    ];
+    match stop {
+        Some(sl) => {
+            danger |= away(sl) < 1.0;
+            lines.push(format!("SL: {} ({:.1} % unna)", fmt_num(sl), away(sl)));
+            if covered + 1e-9 < qty {
+                danger = true;
+                lines.push(format!(
+                    "\u{26a0}\u{fe0f} SL dekker bare {:.0} % av posisjonen",
+                    covered / qty * 100.0
+                ));
+            }
+        }
+        None => lines.push("\u{26a0}\u{fe0f} SL: ingen".to_string()),
+    }
+    lines.push(target.map_or("TP: \u{2013}".to_string(), |t| {
+        format!("TP: {} ({:.1} % unna)", fmt_num(t), away(t))
+    }));
+    if p.liquidation_price > 0.0 {
+        danger |= away(p.liquidation_price) < 2.0;
+        lines.push(format!(
+            "Likvidasjon: {} ({:.1} % unna)",
             fmt_num(p.liquidation_price),
             away(p.liquidation_price)
-        )
-    } else {
-        String::new()
-    };
-    let icon = if pnl >= 0.0 { "\u{1f7e2}" } else { "\u{1f534}" };
-    (
-        format!(
-            "{icon} *{coin}* {} {:.0} \u{b7} inn {} \u{b7} nå {} \u{b7} `{pnl:+.0}` ({pct:+.1} %)\n{sl} \u{b7} {tp}{liq}",
-            if short { "SHORT" } else { "LONG" },
-            p.amount.abs() * mark,
-            fmt_num(p.entry_price),
-            fmt_num(mark),
-        ),
-        danger,
-    )
+        ));
+    }
+    (lines.join("\n"), danger)
 }
 
 /// The Telegram messages due this cycle in watch mode.
@@ -2302,8 +2314,17 @@ mod tests {
         let orders = vec![("BTCUSDC".to_string(), vec![stop])];
         let (text, danger) = status_lines(&pos, &orders[0].1);
         println!("{text}");
-        assert!(text.contains("*BTC* SHORT 11691") && text.contains("`+105`"));
-        assert!(text.contains("SL 49400 (4.3 %)") && text.contains("likv 50070 (5.7 %)"));
+        assert!(text.contains("*BTC* SHORT\nStørrelse: 11691 USDC") && text.contains("`+105`"));
+        assert!(
+            text.contains("SL: 49400 (4.3 % unna)")
+                && text.contains("Likvidasjon: 50070 (5.7 % unna)")
+        );
+        let half = TriggerOrder {
+            quantity: 0.117,
+            ..orders[0].1[0].clone()
+        };
+        let (partial, warn) = status_lines(&pos, &[half]);
+        assert!(warn && partial.contains("dekker bare 47 %"));
         assert!(!danger);
 
         let t0 = 10 * HOUR_MS;
