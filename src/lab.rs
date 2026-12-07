@@ -192,6 +192,10 @@ struct OpenTrade {
     partial_done: bool,
     /// The lock rule has sold its share.
     locked: bool,
+    /// Research: scaling into a winner (`LAB_PYRAMID_N`, `LAB_PYRAMID_STEP_ATR`).
+    first_entry: f64,
+    full_notional: f64,
+    adds: u32,
 }
 
 pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
@@ -452,6 +456,7 @@ fn simulate(
                     };
                 }
                 ratchet_ladder(pos);
+                add_to_winner(pos, bar, costs);
             }
         }
 
@@ -642,7 +647,57 @@ fn open_position(
         realized: 0.0,
         partial_done: false,
         locked: false,
+        first_entry: entry_price,
+        full_notional: 0.0,
+        adds: 0,
     })
+    .map(start_pyramid)
+}
+
+fn pyramid() -> (u32, f64) {
+    let n = std::env::var("LAB_PYRAMID_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32);
+    let step = std::env::var("LAB_PYRAMID_STEP_ATR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0f64);
+    (n, step)
+}
+
+/// With pyramiding on, the first fill is one of `n` equal parts.
+fn start_pyramid(mut pos: OpenTrade) -> OpenTrade {
+    let (n, _) = pyramid();
+    if n > 1 {
+        pos.full_notional = pos.notional;
+        pos.notional /= f64::from(n);
+    }
+    pos
+}
+
+/// After the exit test on a bar: add the next part when the bar has reached
+/// `adds + 1` steps of ATR beyond the first fill. The average entry moves;
+/// the stop does not.
+fn add_to_winner(pos: &mut OpenTrade, bar: &Candle, costs: &CostModel) {
+    let (n, step) = pyramid();
+    if n <= 1 || pos.adds + 1 >= n || !pos.atr_at_entry.is_finite() || pos.atr_at_entry <= 0.0 {
+        return;
+    }
+    let dist = f64::from(pos.adds + 1) * step * pos.atr_at_entry;
+    let (reached, level) = if pos.short {
+        let l = pos.first_entry - dist;
+        (bar.low <= l, l.min(bar.open))
+    } else {
+        let l = pos.first_entry + dist;
+        (bar.high >= l, l.max(bar.open))
+    };
+    if !reached {
+        return;
+    }
+    let price = if pos.short { costs.sell_fill(level) } else { costs.buy_fill(level) };
+    let part = pos.full_notional / f64::from(n);
+    let qty = pos.notional / pos.entry_price + part / price;
+    pos.notional += part;
+    pos.entry_price = pos.notional / qty;
+    pos.adds += 1;
 }
 
 /// Whether a resting stop or target fills inside `bar`, and at what price.
@@ -1650,6 +1705,9 @@ mod tests {
             realized: 0.0,
             partial_done: false,
             locked: false,
+            first_entry: 100.0,
+            full_notional: 0.0,
+            adds: 0,
         }
     }
 
