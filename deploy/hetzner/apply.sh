@@ -19,7 +19,7 @@ rm -f /etc/cron.d/tempest-monitor
 # deploy key /root/.ssh/diablo_deploy exists.
 chmod +x "$here/status/report.sh"
 cat > /etc/cron.d/tempest-status <<'CRON'
-7 * * * * root /opt/tempest/deploy/hetzner/status/report.sh >> /var/log/tempest/status.log 2>&1
+*/10 * * * * root /opt/tempest/deploy/hetzner/status/report.sh >> /var/log/tempest/status.log 2>&1
 CRON
 # After the bot has had a minute to start, so the report shows its startup.
 # A transient timer, not a background job: systemd ends a oneshot deploy's

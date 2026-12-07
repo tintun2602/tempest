@@ -494,6 +494,8 @@ pub struct TriggerOrder {
     pub kind: Option<TriggerKind>,
     pub side: Side,
     pub trigger_price: f64,
+    /// Quantity it closes; 0 for a close-position order (the whole position).
+    pub quantity: f64,
 }
 
 /// USDⓈ-M perpetual futures: market data, account, and orders. One trait

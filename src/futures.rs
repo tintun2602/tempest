@@ -22,7 +22,8 @@ use crate::exchange::binance_futures::{BinanceFuturesClient, PRODUCTION_URL};
 use crate::exchange::binance_wallet::BinanceWalletClient;
 use crate::exchange::WalletExchange;
 use crate::exchange::{
-    Candle, FuturesExchange, FuturesPosition, Side, SymbolFilters, TriggerKind, TriggerOrder,
+    Candle, FuturesAccount, FuturesExchange, FuturesPosition, Side, SymbolFilters, TriggerKind,
+    TriggerOrder,
 };
 use crate::notify::Notifier;
 use crate::risk::{CashFlow, RiskManager};
@@ -374,6 +375,12 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
     wallet: Option<&mut Wallet<W>>,
 ) -> Result<(), String> {
     if watch_only() {
+        if let Err(e) = write_book(ex, config).await {
+            if is_rate_limited(&e) {
+                return Err(e);
+            }
+            warn!("position report not written: {e}");
+        }
         for symbol in &config.trading_pairs {
             match watch_symbol(ex, config, leverage, symbol, notifier, params).await {
                 Ok(()) => {}
@@ -1659,6 +1666,103 @@ async fn watch_symbol<E: FuturesExchange>(
     Ok(())
 }
 
+/// Watch mode: the owner's own positions and their stop and target orders,
+/// written each cycle to `book.md` in the state directory for the status
+/// report, so they can be checked without screenshots. Read only.
+async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<(), String> {
+    let account = ex.account().await?;
+    let positions: Vec<FuturesPosition> = ex
+        .positions()
+        .await?
+        .into_iter()
+        .filter(|p| p.amount != 0.0)
+        .collect();
+    let mut symbols: BTreeSet<String> = config.trading_pairs.iter().cloned().collect();
+    symbols.extend(positions.iter().map(|p| p.symbol.clone()));
+    let mut orders = Vec::new();
+    for symbol in &symbols {
+        orders.push((symbol.clone(), ex.trigger_orders(symbol).await?));
+    }
+    let text = book_text(now_ms(), account, &positions, &orders);
+    let path = crate::risk::state_dir_from_env().join("book.md");
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn book_text(
+    now: u64,
+    account: FuturesAccount,
+    positions: &[FuturesPosition],
+    orders: &[(String, Vec<TriggerOrder>)],
+) -> String {
+    let mut out = format!(
+        "Read at {} UTC\nEquity {:.2} (available {:.2})\n",
+        {
+            let (y, m, d) = crate::archive::civil(now / 86_400_000);
+            let mins = now / 60_000 % 1_440;
+            format!("{y}-{m:02}-{d:02} {:02}:{:02}", mins / 60, mins % 60)
+        },
+        account.equity,
+        account.available
+    );
+    if positions.is_empty() {
+        out.push_str("No open positions\n");
+    }
+    for p in positions {
+        let side = if p.is_short() { "SHORT" } else { "LONG" };
+        let qty = p.amount.abs();
+        out.push_str(&format!(
+            "{} {side} {:.4} (notional {:.0}) entry {:.2} mark {:.2} liq {:.2} pnl {:+.2}\n",
+            p.symbol,
+            qty,
+            qty * p.mark_price,
+            p.entry_price,
+            p.mark_price,
+            p.liquidation_price,
+            p.amount * (p.mark_price - p.entry_price)
+        ));
+        let mut protected = 0.0;
+        for (sym, list) in orders {
+            if sym != &p.symbol {
+                continue;
+            }
+            for o in list {
+                let what = match o.kind {
+                    Some(TriggerKind::Stop) => "stop",
+                    Some(TriggerKind::TakeProfit) => "take profit",
+                    None => "other trigger",
+                };
+                let size = if o.quantity > 0.0 {
+                    format!("{:.4}", o.quantity)
+                } else {
+                    "whole position".to_string()
+                };
+                out.push_str(&format!(
+                    "  {what} {:?} at {:.2}, {size}\n",
+                    o.side, o.trigger_price
+                ));
+                let closes = (o.side == Side::Buy) == p.is_short();
+                if o.kind == Some(TriggerKind::Stop) && closes {
+                    protected += if o.quantity > 0.0 { o.quantity } else { qty };
+                }
+            }
+        }
+        if protected + 1e-9 < qty {
+            out.push_str(&format!(
+                "  WARNING: stops cover {protected:.4} of {qty:.4}\n"
+            ));
+        }
+    }
+    for (sym, list) in orders {
+        if !list.is_empty() && !positions.iter().any(|p| &p.symbol == sym) {
+            out.push_str(&format!(
+                "{sym}: {} trigger order(s) without a position\n",
+                list.len()
+            ));
+        }
+    }
+    out
+}
+
 fn entries_paused() -> bool {
     std::env::var("PAUSE_ENTRIES")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -1845,6 +1949,7 @@ mod tests {
                 kind: Some(kind),
                 side,
                 trigger_price: price,
+                quantity: 0.0,
             });
             Ok(id)
         }
@@ -1897,6 +2002,47 @@ mod tests {
             mark_price: 2_000.0,
             liquidation_price: 0.0,
         }
+    }
+
+    #[test]
+    fn book_warns_when_a_stop_covers_only_part_of_a_position() {
+        let pos = FuturesPosition {
+            symbol: "BTCUSDC".into(),
+            amount: -0.25,
+            entry_price: 47_800.0,
+            mark_price: 47_700.0,
+            liquidation_price: 49_930.0,
+        };
+        let half = TriggerOrder {
+            id: 1,
+            kind: Some(TriggerKind::Stop),
+            side: Side::Buy,
+            trigger_price: 49_400.0,
+            quantity: 0.12,
+        };
+        let acct = FuturesAccount {
+            equity: 619.0,
+            available: 300.0,
+        };
+        let text = book_text(
+            1_765_000_000_000,
+            acct,
+            std::slice::from_ref(&pos),
+            &[("BTCUSDC".into(), vec![half.clone()])],
+        );
+        assert!(text.contains("BTCUSDC SHORT 0.2500") && text.contains("pnl +25.00"));
+        assert!(text.contains("stop Buy at 49400.00, 0.1200") && text.contains("WARNING"));
+        let whole = TriggerOrder {
+            quantity: 0.0,
+            ..half
+        };
+        let text = book_text(
+            1_765_000_000_000,
+            acct,
+            &[pos],
+            &[("BTCUSDC".into(), vec![whole])],
+        );
+        assert!(text.contains("whole position") && !text.contains("WARNING"));
     }
 
     #[test]
@@ -2275,6 +2421,7 @@ mod tests {
             kind: Some(TriggerKind::Stop),
             side: Side::Sell,
             trigger_price: 1_950.0,
+            quantity: 0.0,
         });
         ensure_stop(
             &ex,
@@ -2307,6 +2454,7 @@ mod tests {
             kind: Some(TriggerKind::Stop),
             side: Side::Buy,
             trigger_price: price,
+            quantity: 0.0,
         }
     }
 
@@ -2547,6 +2695,7 @@ mod tests {
             kind: Some(TriggerKind::Stop),
             side: Side::Buy,
             trigger_price: 2_100.0,
+            quantity: 0.0,
         });
         let short = FuturesPosition {
             mark_price: 1_900.0,
@@ -2567,6 +2716,7 @@ mod tests {
             kind: Some(TriggerKind::Stop),
             side: Side::Buy,
             trigger_price: 2_100.0,
+            quantity: 0.0,
         });
         FuturesPosition {
             mark_price: 1_900.0,
@@ -2725,6 +2875,7 @@ mod tests {
             kind,
             side,
             trigger_price,
+            quantity: 0.0,
         }
     }
 
@@ -2954,6 +3105,7 @@ mod tests {
             kind: Some(TriggerKind::Stop),
             side: Side::Buy,
             trigger_price: 1_999.9,
+            quantity: 0.0,
         });
         let short = FuturesPosition {
             mark_price: 1_900.0,

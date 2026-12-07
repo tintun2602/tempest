@@ -2,7 +2,7 @@
 # Push a status report to a private status repo (default tintun2602/diablo;
 # a fork sets STATUS_REPO and STATUS_EMAIL in /etc/tempest/bot.env): bot state, the
 # deployed commit, trades and errors from the bot's log, the non-secret
-# settings, the latest nightly lab report. Run hourly by cron and after every deploy (both from apply.sh).
+# settings, the latest nightly lab report. Run every 10 minutes by cron and after every deploy (both from apply.sh).
 # Does nothing until the deploy key /root/.ssh/diablo_deploy exists.
 set -uo pipefail
 key=/root/.ssh/diablo_deploy
@@ -44,6 +44,13 @@ block() { echo '```'; cat; echo '```'; }
     free -m | head -2
     df -h / | tail -1
   } | block
+  echo
+  echo "## Positions and stop/target orders (watch mode, read by the bot)"
+  if [[ -f /var/lib/tempest/bot/book.md ]]; then
+    scrub < /var/lib/tempest/bot/book.md | block
+  else
+    echo "Not written yet (only in watch mode)."
+  fi
   echo
   echo "## Settings (no keys, secrets or tokens)"
   # As the bot sees them: the git settings.env wins over bot.env.

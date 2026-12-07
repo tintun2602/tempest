@@ -23,7 +23,8 @@ asks.
   Pushing to master is therefore a production deploy: run `cargo test` and
   `cargo clippy --all-targets` first.
 - **Status back:** the server pushes `status.md` (bot state, trades, errors,
-  settings without secrets) to the private repo `tintun2602/diablo` hourly
+  settings without secrets, and in watch mode his positions with their stop and
+  target orders) to the private repo `tintun2602/diablo` every 10 minutes
   and a minute after every deploy, including the nightly lab's `LAB_REPORT`.
   Read it there; there is no other access
   to the server from a cloud session.

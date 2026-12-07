@@ -170,7 +170,7 @@ fn files(start_ms: u64, end_ms: u64, now_ms: u64) -> Vec<ArchiveFile> {
 
 /// Days since the epoch to a proleptic Gregorian `(year, month, day)`
 /// (Howard Hinnant's `civil_from_days`).
-fn civil(days: u64) -> (i64, u32, u32) {
+pub(crate) fn civil(days: u64) -> (i64, u32, u32) {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

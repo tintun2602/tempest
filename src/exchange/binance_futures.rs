@@ -394,6 +394,7 @@ fn parse_trigger_orders(resp: &serde_json::Value) -> Result<Vec<TriggerOrder>, S
                 kind,
                 side,
                 trigger_price: parse_str_f64_or_zero(&o["triggerPrice"]),
+                quantity: parse_str_f64_or_zero(&o["quantity"]),
             })
         })
         .collect())
