@@ -1765,6 +1765,17 @@ static STATUS: Mutex<StatusClock> = Mutex::new(StatusClock {
 
 const HOUR_MS: u64 = 3_600_000;
 
+/// `WATCH_STATUS_MIN` (owner, 2026-12-07: he checks often): minutes between
+/// status messages while a position is open; one hour when unset. The bot
+/// polls every five minutes, so that is the shortest that means anything.
+fn status_every_ms() -> u64 {
+    std::env::var("WATCH_STATUS_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|m| *m > 0)
+        .map_or(HOUR_MS, |m| m * 60_000)
+}
+
 fn fmt_num(x: f64) -> String {
     if x.abs() >= 100.0 {
         format!("{x:.0}")
@@ -1894,7 +1905,7 @@ fn status_updates(
         }
     }
     if !lines.is_empty()
-        && (now.saturating_sub(clock.hourly) >= HOUR_MS || !clock.started)
+        && (now.saturating_sub(clock.hourly) >= status_every_ms() || !clock.started)
         && !new_or_closed
     {
         let all: Vec<&str> = lines.iter().map(|(_, t, _)| t.as_str()).collect();
