@@ -375,13 +375,19 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
     wallet: Option<&mut Wallet<W>>,
 ) -> Result<(), String> {
     if watch_only() {
-        if let Err(e) = write_book(ex, config).await {
-            if is_rate_limited(&e) {
-                return Err(e);
+        match write_book(ex, config).await {
+            Ok((positions, orders)) => {
+                for msg in status_updates(now_ms(), &positions, &orders) {
+                    notifier.send(&msg).await;
+                }
             }
-            warn!("position report not written: {e}");
+            Err(e) if is_rate_limited(&e) => return Err(e),
+            Err(e) => warn!("position report not written: {e}"),
         }
-        for symbol in &config.trading_pairs {
+        let signals = std::env::var("WATCH_SIGNALS")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        for symbol in config.trading_pairs.iter().filter(|_| signals) {
             match watch_symbol(ex, config, leverage, symbol, notifier, params).await {
                 Ok(()) => {}
                 Err(e) if is_rate_limited(&e) => return Err(e),
@@ -1716,7 +1722,9 @@ async fn watch_symbol<E: FuturesExchange>(
 /// Watch mode: the owner's own positions and their stop and target orders,
 /// written each cycle to `book.md` in the state directory for the status
 /// report, so they can be checked without screenshots. Read only.
-async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<(), String> {
+type Book = (Vec<FuturesPosition>, Vec<(String, Vec<TriggerOrder>)>);
+
+async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<Book, String> {
     let account = ex.account().await?;
     let positions: Vec<FuturesPosition> = ex
         .positions()
@@ -1732,7 +1740,157 @@ async fn write_book<E: FuturesExchange>(ex: &E, config: &Config) -> Result<(), S
     }
     let text = book_text(now_ms(), account, &positions, &orders);
     let path = crate::risk::state_dir_from_env().join("book.md");
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((positions, orders))
+}
+
+/// When the owner last got each kind of status message, so the updates
+/// stay few: one per hour, a warning at most every 30 minutes per pair, and
+/// one when a position opens or closes.
+#[derive(Default)]
+struct StatusClock {
+    hourly: u64,
+    open: BTreeSet<String>,
+    warned: Vec<(String, u64)>,
+    started: bool,
+}
+
+static STATUS: Mutex<StatusClock> = Mutex::new(StatusClock {
+    hourly: 0,
+    open: BTreeSet::new(),
+    warned: Vec::new(),
+    started: false,
+});
+
+const HOUR_MS: u64 = 3_600_000;
+
+fn fmt_num(x: f64) -> String {
+    if x.abs() >= 100.0 {
+        format!("{x:.0}")
+    } else if x.abs() >= 1.0 {
+        format!("{x:.2}")
+    } else {
+        format!("{x:.4}")
+    }
+}
+
+/// One position as two short lines: size, entry, mark and P&L; then the
+/// stop, target and liquidation with how far each is from the mark.
+fn status_lines(p: &FuturesPosition, orders: &[TriggerOrder]) -> (String, bool) {
+    let short = p.is_short();
+    let closing = if short { Side::Buy } else { Side::Sell };
+    let pick = |kind| {
+        orders
+            .iter()
+            .filter(|o| o.kind == Some(kind) && o.side == closing)
+            .map(|o| o.trigger_price)
+            .reduce(|a, b| {
+                if short == (kind == TriggerKind::Stop) {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                }
+            })
+    };
+    let (stop, target) = (pick(TriggerKind::Stop), pick(TriggerKind::TakeProfit));
+    let mark = p.mark_price;
+    let away = |level: f64| (level - mark).abs() / mark * 100.0;
+    let pnl = p.amount * (mark - p.entry_price);
+    let pct = if short {
+        p.entry_price / mark - 1.0
+    } else {
+        mark / p.entry_price - 1.0
+    } * 100.0;
+    let coin = p.symbol.trim_end_matches("USDC");
+    let mut danger = stop.is_none();
+    let sl = match stop {
+        Some(s) => {
+            danger |= away(s) < 1.0;
+            format!("SL {} ({:.1} %)", fmt_num(s), away(s))
+        }
+        None => "\u{26a0}\u{fe0f} ingen SL".to_string(),
+    };
+    let tp = target.map_or("TP \u{2013}".to_string(), |t| {
+        format!("TP {} ({:.1} %)", fmt_num(t), away(t))
+    });
+    let liq = if p.liquidation_price > 0.0 {
+        danger |= away(p.liquidation_price) < 2.0;
+        format!(
+            " \u{b7} likv {} ({:.1} %)",
+            fmt_num(p.liquidation_price),
+            away(p.liquidation_price)
+        )
+    } else {
+        String::new()
+    };
+    let icon = if pnl >= 0.0 { "\u{1f7e2}" } else { "\u{1f534}" };
+    (
+        format!(
+            "{icon} *{coin}* {} {:.0} \u{b7} inn {} \u{b7} nå {} \u{b7} `{pnl:+.0}` ({pct:+.1} %)\n{sl} \u{b7} {tp}{liq}",
+            if short { "SHORT" } else { "LONG" },
+            p.amount.abs() * mark,
+            fmt_num(p.entry_price),
+            fmt_num(mark),
+        ),
+        danger,
+    )
+}
+
+/// The Telegram messages due this cycle in watch mode.
+fn status_updates(
+    now: u64,
+    positions: &[FuturesPosition],
+    orders: &[(String, Vec<TriggerOrder>)],
+) -> Vec<String> {
+    let mut clock = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    let none = Vec::new();
+    let lines: Vec<(String, String, bool)> = positions
+        .iter()
+        .map(|p| {
+            let list = orders
+                .iter()
+                .find(|(s, _)| s == &p.symbol)
+                .map_or(&none, |(_, l)| l);
+            let (text, danger) = status_lines(p, list);
+            (p.symbol.clone(), text, danger)
+        })
+        .collect();
+    let now_open: BTreeSet<String> = lines.iter().map(|(s, _, _)| s.clone()).collect();
+    let mut out = Vec::new();
+    if clock.started {
+        for gone in clock.open.difference(&now_open) {
+            out.push(format!(
+                "\u{2705} *{}*-posisjonen er lukket",
+                gone.trim_end_matches("USDC")
+            ));
+        }
+        for (sym, text, _) in &lines {
+            if !clock.open.contains(sym) {
+                out.push(format!("\u{1f195} Ny posisjon\n{text}"));
+            }
+        }
+    }
+    let new_or_closed = !out.is_empty();
+    clock
+        .warned
+        .retain(|(_, t)| now.saturating_sub(*t) < HOUR_MS / 2);
+    for (sym, text, danger) in &lines {
+        if *danger && !clock.warned.iter().any(|(s, _)| s == sym) {
+            out.push(format!("\u{26a0}\u{fe0f} Nær SL eller likvidasjon\n{text}"));
+            clock.warned.push((sym.clone(), now));
+        }
+    }
+    if !lines.is_empty()
+        && (now.saturating_sub(clock.hourly) >= HOUR_MS || !clock.started)
+        && !new_or_closed
+    {
+        let all: Vec<&str> = lines.iter().map(|(_, t, _)| t.as_str()).collect();
+        out.push(all.join("\n\n"));
+        clock.hourly = now;
+    }
+    clock.open = now_open;
+    clock.started = true;
+    out
 }
 
 fn book_text(
@@ -2122,6 +2280,62 @@ mod tests {
         assert_eq!(msg.lines().count(), 4);
         std::env::remove_var("WATCH_MARGIN");
         std::env::remove_var("WATCH_LEVERAGE");
+    }
+
+    #[test]
+    fn trade_status_is_hourly_with_warnings_and_open_close_notes() {
+        let pos = FuturesPosition {
+            symbol: "BTCUSDC".into(),
+            amount: -0.2468,
+            entry_price: 47_798.5,
+            mark_price: 47_372.0,
+            liquidation_price: 50_070.5,
+        };
+        let stop = TriggerOrder {
+            id: 1,
+            kind: Some(TriggerKind::Stop),
+            side: Side::Buy,
+            trigger_price: 49_400.0,
+            quantity: 0.0,
+        };
+        let orders = vec![("BTCUSDC".to_string(), vec![stop])];
+        let (text, danger) = status_lines(&pos, &orders[0].1);
+        println!("{text}");
+        assert!(text.contains("*BTC* SHORT 11691") && text.contains("`+105`"));
+        assert!(text.contains("SL 49400 (4.3 %)") && text.contains("likv 50070 (5.7 %)"));
+        assert!(!danger);
+
+        let t0 = 10 * HOUR_MS;
+        // First cycle: the current status once.
+        assert_eq!(
+            status_updates(t0, std::slice::from_ref(&pos), &orders).len(),
+            1
+        );
+        // Ten minutes later: nothing.
+        assert!(status_updates(t0 + 600_000, std::slice::from_ref(&pos), &orders).is_empty());
+        // Within 1 % of the stop: one warning, not repeated for 30 minutes.
+        let near = FuturesPosition {
+            mark_price: 49_100.0,
+            ..pos.clone()
+        };
+        let w = status_updates(t0 + 1_200_000, std::slice::from_ref(&near), &orders);
+        assert!(w.len() == 1 && w[0].contains("Nær SL"));
+        assert!(status_updates(t0 + 1_500_000, std::slice::from_ref(&near), &orders).is_empty());
+        // An hour after the first: the hourly status.
+        assert_eq!(
+            status_updates(t0 + HOUR_MS, std::slice::from_ref(&pos), &orders).len(),
+            1
+        );
+        // Closed.
+        let c = status_updates(t0 + HOUR_MS + 600_000, &[], &orders);
+        assert!(c.len() == 1 && c[0].contains("lukket"));
+        // Opened again.
+        let o = status_updates(
+            t0 + HOUR_MS + 1_200_000,
+            std::slice::from_ref(&pos),
+            &orders,
+        );
+        assert!(o.len() == 1 && o[0].contains("Ny posisjon"));
     }
 
     #[test]
