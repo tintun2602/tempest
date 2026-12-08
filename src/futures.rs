@@ -1835,6 +1835,10 @@ struct Pyramid {
     max_adds: u32,
     share: f64,
     liq_pct: f64,
+    /// `WATCH_PYRAMID_RETRACE_PCT` (owner, 2026-12-08, Aleks' advice): once the
+    /// step is made, wait for a bounce of this many percent off the extreme and
+    /// add into it. 0 adds at the step itself.
+    retrace_pct: f64,
 }
 
 impl Pyramid {
@@ -1850,6 +1854,7 @@ impl Pyramid {
             max_adds: get("WATCH_PYRAMID_MAX")? as u32,
             share: get("WATCH_PYRAMID_SHARE").unwrap_or(0.5).min(1.0),
             liq_pct: get("WATCH_PYRAMID_LIQ_PCT").unwrap_or(5.0),
+            retrace_pct: get("WATCH_PYRAMID_RETRACE_PCT").unwrap_or(0.0),
         })
     }
 }
@@ -1889,26 +1894,30 @@ const PYRAMID_FILE: &str = "pyramid-state.txt";
 
 /// `SYMBOL SIDE adds reference_price` per position, so a restart neither
 /// forgets an add nor repeats one.
-fn pyramid_state(file: &std::path::Path) -> Vec<(String, String, u32, f64)> {
+/// Symbol, side, adds made, reference price (entry, or the swing extreme of
+/// the last add), and the best price seen since.
+type PyramidRow = (String, String, u32, f64, f64);
+
+fn pyramid_state(file: &std::path::Path) -> Vec<PyramidRow> {
     std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
             let mut it = l.split_whitespace();
-            Some((
-                it.next()?.to_string(),
-                it.next()?.to_string(),
-                it.next()?.parse().ok()?,
-                it.next()?.parse().ok()?,
-            ))
+            let symbol = it.next()?.to_string();
+            let side = it.next()?.to_string();
+            let adds = it.next()?.parse().ok()?;
+            let reference: f64 = it.next()?.parse().ok()?;
+            let best = it.next().and_then(|v| v.parse().ok()).unwrap_or(reference);
+            Some((symbol, side, adds, reference, best))
         })
         .collect()
 }
 
-fn save_pyramid_state(file: &std::path::Path, rows: &[(String, String, u32, f64)]) {
+fn save_pyramid_state(file: &std::path::Path, rows: &[PyramidRow]) {
     let text: String = rows
         .iter()
-        .map(|(s, d, n, r)| format!("{s} {d} {n} {r}\n"))
+        .map(|(s, d, n, r, b)| format!("{s} {d} {n} {r} {b}\n"))
         .collect();
     if let Err(e) = std::fs::write(file, text) {
         warn!("{}: {e}", file.display());
@@ -1928,7 +1937,7 @@ async fn pyramid<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), 
         .collect();
     let mut rows = pyramid_state(&file);
     // Forget positions that are gone or turned around.
-    rows.retain(|(s, d, _, _)| {
+    rows.retain(|(s, d, _, _, _)| {
         positions
             .iter()
             .any(|p| &p.symbol == s && (if p.is_short() { "SHORT" } else { "LONG" }) == d)
@@ -1938,26 +1947,46 @@ async fn pyramid<E: FuturesExchange>(ex: &E, notifier: &Notifier) -> Result<(), 
         let dir = if short { "SHORT" } else { "LONG" };
         let i = match rows
             .iter()
-            .position(|(s, d, _, _)| s == &p.symbol && d == dir)
+            .position(|(s, d, _, _, _)| s == &p.symbol && d == dir)
         {
             Some(i) => i,
             None => {
-                rows.push((p.symbol.clone(), dir.to_string(), 0, p.entry_price));
+                rows.push((
+                    p.symbol.clone(),
+                    dir.to_string(),
+                    0,
+                    p.entry_price,
+                    p.entry_price,
+                ));
                 rows.len() - 1
             }
         };
         let (adds, reference) = (rows[i].2, rows[i].3);
-        let moved = if short {
-            1.0 - p.mark_price / reference
+        let mark = p.mark_price;
+        let best = if short {
+            rows[i].4.min(mark)
         } else {
-            p.mark_price / reference - 1.0
-        } * 100.0;
-        if adds >= rule.max_adds || moved < rule.step_pct || p.mark_price <= 0.0 {
+            rows[i].4.max(mark)
+        };
+        rows[i].4 = best;
+        let pct = |a: f64, b: f64| if short { 1.0 - a / b } else { a / b - 1.0 } * 100.0;
+        // How far the best price has gone past the reference, and how far the
+        // mark has come back from that best price.
+        let went = pct(best, reference);
+        let back = -pct(mark, best);
+        let due = if rule.retrace_pct > 0.0 {
+            went >= rule.step_pct && back >= rule.retrace_pct && pct(mark, reference) > 0.0
+        } else {
+            pct(mark, reference) >= rule.step_pct
+        };
+        if adds >= rule.max_adds || !due || mark <= 0.0 {
             continue;
         }
         // Whatever happens next, this step is used: no retry every cycle.
+        // With retracement the next step is measured from this swing's extreme.
         rows[i].2 = adds + 1;
-        rows[i].3 = p.mark_price;
+        rows[i].3 = if rule.retrace_pct > 0.0 { best } else { mark };
+        rows[i].4 = mark;
         save_pyramid_state(&file, &rows);
         let equity = ex.account().await?.equity;
         let qty = p.amount.abs();
@@ -2468,6 +2497,9 @@ mod tests {
     use super::*;
     use crate::exchange::{FuturesAccount, OrderOutcome, Transfer, TriggerOrder};
 
+    /// Tests that set environment variables take turns.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[derive(Default)]
     struct Fake {
         positions: Mutex<Vec<FuturesPosition>>,
@@ -2728,7 +2760,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pyramid_adds_once_per_step_and_moves_the_stop_to_the_average() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pyr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(PYRAMID_FILE);
@@ -2779,6 +2813,62 @@ mod tests {
             .starts_with("ETHUSDC SHORT 1 1880"));
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn pyramid_with_retrace_waits_for_the_bounce() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pyr-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join(PYRAMID_FILE));
+        let ex = Fake::default();
+        let at = |mark: f64| FuturesPosition {
+            symbol: "ETHUSDC".into(),
+            amount: -0.1,
+            entry_price: 2_000.0,
+            mark_price: mark,
+            liquidation_price: 3_000.0,
+        };
+        ex.triggers.lock().unwrap().push(TriggerOrder {
+            id: 9,
+            kind: Some(TriggerKind::Stop),
+            side: Side::Buy,
+            trigger_price: 2_100.0,
+            quantity: 0.0,
+        });
+        *ex.account_after.lock().unwrap() = Some(FuturesAccount {
+            equity: 120.0,
+            available: 100.0,
+        });
+        std::env::set_var("STATE_DIR", &dir);
+        std::env::set_var("WATCH_PYRAMID_STEP_PCT", "4");
+        std::env::set_var("WATCH_PYRAMID_MAX", "3");
+        std::env::set_var("WATCH_PYRAMID_RETRACE_PCT", "1.5");
+        let sells = |ex: &Fake| {
+            ex.log()
+                .iter()
+                .filter(|c| c.starts_with("market SELL"))
+                .count()
+        };
+        // 5 % down: the step is made, but no bounce yet.
+        *ex.positions.lock().unwrap() = vec![at(1_900.0)];
+        pyramid(&ex, &quiet()).await.unwrap();
+        assert_eq!(sells(&ex), 0);
+        // Lower still, then a 2 % bounce off 1880: add into it.
+        *ex.positions.lock().unwrap() = vec![at(1_880.0)];
+        pyramid(&ex, &quiet()).await.unwrap();
+        assert_eq!(sells(&ex), 0);
+        *ex.positions.lock().unwrap() = vec![at(1_918.0)];
+        pyramid(&ex, &quiet()).await.unwrap();
+        std::env::remove_var("WATCH_PYRAMID_STEP_PCT");
+        std::env::remove_var("WATCH_PYRAMID_MAX");
+        std::env::remove_var("WATCH_PYRAMID_RETRACE_PCT");
+        std::env::remove_var("STATE_DIR");
+        assert_eq!(sells(&ex), 1, "{:?}", ex.log());
+        // The next step is measured from the swing low, 1880.
+        let state = std::fs::read_to_string(dir.join(PYRAMID_FILE)).unwrap();
+        assert!(state.starts_with("ETHUSDC SHORT 1 1880 1918"), "{state}");
+    }
+
     #[test]
     fn stop_guard_goes_to_entry_at_three_and_keeps_half_from_six() {
         let g = StopGuard {
@@ -2801,7 +2891,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn stop_guard_tightens_his_stop_and_never_opens_or_closes() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ex = Fake::default();
         {
             let mut p = ex.positions.lock().unwrap();
