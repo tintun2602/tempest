@@ -30,7 +30,7 @@ use crate::risk::{CashFlow, RiskManager};
 use crate::strategies::{StrategyKind, REWARD_RISK};
 use crate::strategy::{self, IndicatorSnapshot, ShortDecision, Signal, StrategyParams};
 use crate::wallet::{self, Moved, Wallet};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -154,6 +154,7 @@ pub async fn run(config: &Config) {
     if let Some(e) = owned.take_read_error() {
         ownership_alert(
             &notifier,
+            &OWNED_UNREAD_ALERTED,
             &format!(
                 "\u{1f6a8} Ownership record not read ({e}). Every position is treated as the \
                  owner's until it can be read."
@@ -469,7 +470,29 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
         // A position the bot did not open is the owner's: it gets the watch
         // services at the end of the cycle and nothing from here.
         if let Some(p) = pos.filter(|p| !owned.is_owned(p)) {
-            if let Some(recorded) = owned.side_of(symbol) {
+            if let Some((recorded, qty)) = owned.entry_of(symbol) {
+                if recorded == p.is_short() {
+                    // Bigger than the bot opened: the owner added to it or
+                    // re-opened it. The stop on this side now protects his
+                    // position, so nothing is cancelled.
+                    let side = if p.is_short() { "SHORT" } else { "LONG" };
+                    info!(
+                        "{symbol}: the {side} position ({}) is bigger than the bot opened ({qty}); \
+                         the owner's now",
+                        p.amount.abs()
+                    );
+                    clear_record(owned, symbol, notifier).await;
+                    notifier
+                        .send(&format!(
+                            "\u{2139}\u{fe0f} *{}* {side} er st\u{f8}rre enn det botten \u{e5}pnet \
+                             (`{}` mot `{qty}`).\nDen regnes som din n\u{e5}: botten styrer den ikke \
+                             lenger. Stoppen st\u{e5}r.",
+                            symbol.trim_end_matches("USDC"),
+                            p.amount.abs()
+                        ))
+                        .await;
+                    continue;
+                }
                 info!(
                     "{symbol}: stale ownership record (the position is {}); dropped",
                     if p.is_short() { "SHORT" } else { "LONG" }
@@ -578,24 +601,27 @@ async fn watch_services<E: FuturesExchange>(
 
 const OWNED_FILE: &str = "owned-positions.txt";
 
-/// The positions the bot opened itself, as (symbol, is_short), remembered in
-/// `owned-positions.txt` (`SYMBOL LONG|SHORT` per line) so a restart keeps
-/// them. Every other position on the trading pairs is the owner's.
+/// The positions the bot opened itself, as symbol -> (is_short, quantity of
+/// the entry order), remembered in `owned-positions.txt` (`SYMBOL LONG|SHORT
+/// QTY` per line) so a restart keeps them. Every other position on the
+/// trading pairs is the owner's, and so is one bigger than the bot opened.
 #[derive(Debug, Default)]
 struct Owned {
     file: Option<PathBuf>,
-    set: BTreeSet<(String, bool)>,
+    set: BTreeMap<String, (bool, f64)>,
     /// Why the record could not be read, until `take_read_error` hands it on.
     read_error: Option<String>,
 }
 
-/// One Telegram alert per process run about the record: a signal stays valid
-/// for hours and the cycle runs every five minutes.
-static OWNED_ALERTED: AtomicBool = AtomicBool::new(false);
+/// One Telegram alert per process run for each of the two record problems
+/// (not read, not saved): a signal stays valid for hours and the cycle runs
+/// every five minutes.
+static OWNED_UNREAD_ALERTED: AtomicBool = AtomicBool::new(false);
+static OWNED_UNSAVED_ALERTED: AtomicBool = AtomicBool::new(false);
 
-async fn ownership_alert(notifier: &Notifier, text: &str) {
+async fn ownership_alert(notifier: &Notifier, once: &AtomicBool, text: &str) {
     error!("{text}");
-    if !OWNED_ALERTED.swap(true, Ordering::SeqCst) {
+    if !once.swap(true, Ordering::SeqCst) {
         notifier.send(text).await;
     }
 }
@@ -607,6 +633,7 @@ async fn clear_record(owned: &mut Owned, symbol: &str, notifier: &Notifier) {
         warn!("{symbol}: ownership record not updated: {e}");
         ownership_alert(
             notifier,
+            &OWNED_UNSAVED_ALERTED,
             &format!(
                 "\u{1f6a8} Ownership record not saved ({e}). No new entries until it can be written."
             ),
@@ -618,21 +645,26 @@ async fn clear_record(owned: &mut Owned, symbol: &str, notifier: &Notifier) {
 impl Owned {
     /// The record in `path`; a missing or unreadable file is an empty one.
     fn load(path: PathBuf) -> Self {
-        let mut set = BTreeSet::new();
+        let mut set = BTreeMap::new();
         let mut read_error = None;
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 for line in text.lines() {
                     let mut parts = line.split_whitespace();
-                    match (parts.next(), parts.next(), parts.next()) {
-                        (Some(sym), Some("LONG"), None) => {
-                            set.insert((sym.to_string(), false));
+                    let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                        (None, _, _, _) => continue,
+                        (Some(sym), Some(side @ ("LONG" | "SHORT")), Some(qty), None) => qty
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|q| q.is_finite() && *q > 0.0)
+                            .map(|q| (sym.to_string(), (side == "SHORT", q))),
+                        _ => None,
+                    };
+                    match parsed {
+                        Some((sym, entry)) => {
+                            set.insert(sym, entry);
                         }
-                        (Some(sym), Some("SHORT"), None) => {
-                            set.insert((sym.to_string(), true));
-                        }
-                        (None, _, _) => {}
-                        _ => warn!("{}: ignoring line {line:?}", path.display()),
+                        None => warn!("{}: ignoring line {line:?}", path.display()),
                     }
                 }
             }
@@ -653,30 +685,37 @@ impl Owned {
         self.read_error.take()
     }
 
-    /// The bot opened this position: same pair, same side.
+    /// The bot opened this position: same pair, same side, and no bigger
+    /// than its entry order (a bigger one has the owner's money in it).
     fn is_owned(&self, pos: &FuturesPosition) -> bool {
-        self.set.contains(&(pos.symbol.clone(), pos.is_short()))
+        self.set.get(&pos.symbol).is_some_and(|(short, qty)| {
+            *short == pos.is_short() && pos.amount.abs() <= qty * (1.0 + 1e-9)
+        })
     }
 
     /// A record on this pair, either side.
     #[cfg(test)]
     fn has(&self, symbol: &str) -> bool {
-        self.set.iter().any(|(s, _)| s == symbol)
+        self.set.contains_key(symbol)
+    }
+
+    /// The recorded side and entry quantity of this pair.
+    fn entry_of(&self, symbol: &str) -> Option<(bool, f64)> {
+        self.set.get(symbol).copied()
     }
 
     /// The recorded side of this pair: `Some(is_short)`.
     fn side_of(&self, symbol: &str) -> Option<bool> {
-        self.set.iter().find(|(s, _)| s == symbol).map(|(_, d)| *d)
+        self.entry_of(symbol).map(|(short, _)| short)
     }
 
     /// Record the entry. If it cannot be written the record is as it was: a
     /// position the bot opened would otherwise look like the owner's after
     /// a restart.
-    fn mark(&mut self, symbol: &str, short: bool) -> Result<(), String> {
+    fn mark(&mut self, symbol: &str, short: bool, qty: f64) -> Result<(), String> {
         let before = self.set.clone();
         // The pair was flat or the bot's own: one side at a time.
-        self.set.retain(|(s, _)| s != symbol);
-        self.set.insert((symbol.to_string(), short));
+        self.set.insert(symbol.to_string(), (short, qty));
         let saved = self.save();
         if saved.is_err() {
             self.set = before;
@@ -686,16 +725,14 @@ impl Owned {
 
     /// Memory is cleared even when the write fails.
     fn clear(&mut self, symbol: &str) -> Result<(), String> {
-        let before = self.set.len();
-        self.set.retain(|(s, _)| s != symbol);
-        if self.set.len() != before {
+        if self.set.remove(symbol).is_some() {
             return self.save();
         }
         Ok(())
     }
 
     fn symbols(&self) -> BTreeSet<String> {
-        self.set.iter().map(|(s, _)| s.clone()).collect()
+        self.set.keys().cloned().collect()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -705,7 +742,9 @@ impl Owned {
         let text: String = self
             .set
             .iter()
-            .map(|(s, short)| format!("{s} {}\n", if *short { "SHORT" } else { "LONG" }))
+            .map(|(s, (short, qty))| {
+                format!("{s} {} {qty}\n", if *short { "SHORT" } else { "LONG" })
+            })
             .collect();
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)
@@ -926,9 +965,10 @@ async fn manage_symbol<E: FuturesExchange>(
     // Recorded before the order goes out: a crash or an error from here on
     // leaves the pair marked, and the next cycle reconciles (flat clears it,
     // a position is managed as the bot's own).
-    if let Err(e) = owned.mark(symbol, short) {
+    if let Err(e) = owned.mark(symbol, short, plan.quantity) {
         ownership_alert(
             notifier,
+            &OWNED_UNSAVED_ALERTED,
             &format!(
                 "\u{1f6a8} Ownership record not saved ({e}). No new entries until it can be written."
             ),
@@ -6273,22 +6313,33 @@ mod tests {
         // Missing file: empty.
         assert!(Owned::load(file.clone()).symbols().is_empty());
         let mut owned = Owned::load(file.clone());
-        owned.mark("ETHUSDC", true).unwrap();
-        owned.mark("BTCUSDC", false).unwrap();
+        owned.mark("ETHUSDC", true, 0.1 + 0.2).unwrap();
+        owned.mark("BTCUSDC", false, 0.005).unwrap();
         let again = Owned::load(file.clone());
-        assert!(again.is_owned(&foreign_position("ETHUSDC", -1.0, 1.0)));
-        assert!(!again.is_owned(&foreign_position("ETHUSDC", 1.0, 1.0)));
-        assert!(again.is_owned(&foreign_position("BTCUSDC", 1.0, 1.0)));
+        // The same size, a smaller one, a bigger one, the other side.
+        assert!(again.is_owned(&foreign_position("ETHUSDC", -(0.1 + 0.2), 1.0)));
+        assert!(again.is_owned(&foreign_position("ETHUSDC", -0.1, 1.0)));
+        assert!(!again.is_owned(&foreign_position("ETHUSDC", -0.31, 1.0)));
+        assert!(!again.is_owned(&foreign_position("ETHUSDC", 0.1, 1.0)));
+        assert!(again.is_owned(&foreign_position("BTCUSDC", 0.005, 1.0)));
+        assert!(!again.is_owned(&foreign_position("BTCUSDC", 0.0051, 1.0)));
+        assert!(!again.is_owned(&foreign_position("SOLUSDC", 0.001, 1.0)));
         owned.clear("ETHUSDC").unwrap();
         let once_more = Owned::load(file.clone());
         assert!(!once_more.has("ETHUSDC") && once_more.has("BTCUSDC"));
-        // Garbage lines are ignored, good ones kept.
-        std::fs::write(&file, "ETHUSDC LONG\nnonsense\nBNBUSDC SIDEWAYS\n\n").unwrap();
+        // Garbage lines, the old two-field form and bad quantities are
+        // ignored, good ones kept.
+        std::fs::write(
+            &file,
+            "ETHUSDC LONG 0.5\nnonsense\nBNBUSDC SIDEWAYS 1\nBTCUSDC LONG\nSOLUSDC LONG abc\n\
+             XRPUSDC SHORT 0\nDOGEUSDC SHORT -1\nADAUSDC LONG NaN\nLTCUSDC LONG 1 2\n\n",
+        )
+        .unwrap();
         let odd = Owned::load(file);
         assert_eq!(odd.symbols(), BTreeSet::from(["ETHUSDC".to_string()]));
         // A file that cannot be written is an error, and nothing is recorded.
         let mut lost = Owned::load(dir.join("missing-dir").join(OWNED_FILE));
-        assert!(lost.mark("ETHUSDC", false).is_err());
+        assert!(lost.mark("ETHUSDC", false, 1.0).is_err());
         assert!(!lost.has("ETHUSDC"));
     }
 
@@ -6437,7 +6488,13 @@ mod tests {
         assert!(market.is_some(), "a real entry went out: {log:?}");
         assert!(owned.is_owned(&foreign_position("ETHUSDC", 0.1, 1.0)));
         assert!(!owned.is_owned(&foreign_position("ETHUSDC", -0.1, 1.0)));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ETHUSDC LONG\n");
+        // The record carries the quantity of the entry order.
+        let ordered = log[market.unwrap()].split(' ').nth(2).unwrap().to_string();
+        assert!(ordered.parse::<f64>().unwrap() > 0.0, "{ordered}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("ETHUSDC LONG {ordered}\n")
+        );
 
         // The position shows up and its stop is gone: the bot puts one back,
         // as for its own position. A restart (reloading the record) too.
@@ -6502,6 +6559,176 @@ mod tests {
         assert!(ex.log().is_empty(), "{:?}", ex.log());
         assert_eq!(ex.positions.lock().unwrap().len(), 1);
         assert_eq!(ex.triggers.lock().unwrap().len(), 1);
+    }
+
+    /// Breakout setup with one ETHUSDC long of `amount`, no stop on the
+    /// exchange, and a record of the bot's entry of `recorded`.
+    fn sized_setup(amount: f64, recorded: f64) -> (Fake, Config, Owned) {
+        let ex = Fake {
+            candles: Some(breakout_candles()),
+            fill_price: 1_500.0,
+            ..Default::default()
+        };
+        ex.positions
+            .lock()
+            .unwrap()
+            .push(foreign_position("ETHUSDC", amount, 1_500.0));
+        let mut config = test_config();
+        config.strategy = StrategyKind::Breakout;
+        let mut owned = Owned::default();
+        owned.mark("ETHUSDC", false, recorded).unwrap();
+        (ex, config, owned)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_position_bigger_than_the_bot_opened_is_the_owners_and_said_once() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("bigger");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, config, mut owned) = sized_setup(0.25, 0.1);
+        // The long's close-position stop: now protecting the owner's size.
+        ex.triggers.lock().unwrap().push(TriggerOrder {
+            side: Side::Sell,
+            ..stop_at(5, 1_400.0)
+        });
+        let notifier = quiet();
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+        for _ in 0..2 {
+            run_cycle(
+                &ex,
+                &config,
+                20,
+                &mut risk,
+                &notifier,
+                &quiet_params(),
+                no_wallet(),
+                &mut owned,
+            )
+            .await
+            .unwrap();
+        }
+        std::env::remove_var("STATE_DIR");
+        assert!(no_orders_touched(&ex), "{:?}", ex.log());
+        assert!(!owned.has("ETHUSDC"), "the record is gone");
+        let said: Vec<String> = notifier
+            .sent()
+            .into_iter()
+            .filter(|m| m.contains("st\u{f8}rre enn det botten"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", notifier.sent());
+        assert!(
+            said[0].starts_with("\u{2139}\u{fe0f} *ETH* LONG")
+                && said[0].contains("(`0.25` mot `0.1`)"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_bigger_position_leaves_the_guard_to_tighten_the_stop() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("bigger-guard");
+        std::env::set_var("STATE_DIR", &dir);
+        let ex = Fake::default();
+        // A short 10 % in profit with its stop at 2100; the bot opened 1.
+        ex.positions
+            .lock()
+            .unwrap()
+            .push(foreign_position("ETHUSDC", -2.0, 1_800.0));
+        ex.triggers.lock().unwrap().push(TriggerOrder {
+            quantity: 2.0,
+            ..stop_at(7, 2_100.0)
+        });
+        std::env::set_var("WATCH_BE_PCT", "3");
+        std::env::set_var("WATCH_KEEP_FROM_PCT", "6");
+        std::env::set_var("WATCH_KEEP_PCT", "50");
+        let params = StrategyParams {
+            trailing_stop_atr: 2.0,
+            ..quiet_params()
+        };
+        let mut owned = Owned::default();
+        owned.mark("ETHUSDC", true, 1.0).unwrap();
+        let notifier = quiet();
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.02);
+        for _ in 0..2 {
+            run_cycle(
+                &ex,
+                &test_config(),
+                20,
+                &mut risk,
+                &notifier,
+                &params,
+                no_wallet(),
+                &mut owned,
+            )
+            .await
+            .unwrap();
+        }
+        std::env::remove_var("WATCH_BE_PCT");
+        std::env::remove_var("WATCH_KEEP_FROM_PCT");
+        std::env::remove_var("WATCH_KEEP_PCT");
+        std::env::remove_var("STATE_DIR");
+        // Only the guard wrote: it moved the stop as it does for the
+        // owner's own (the loop's cancel of leftovers would be a third call).
+        let log = ex.log();
+        assert_eq!(log, vec!["cancel 7", "trigger Stop BUY 1900"], "{log:?}");
+        assert_eq!(
+            ex.triggers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.trigger_price)
+                .collect::<Vec<_>>(),
+            vec![1_900.0],
+            "{log:?}"
+        );
+        assert!(!owned.has("ETHUSDC"));
+        let said = notifier
+            .sent()
+            .iter()
+            .filter(|m| m.contains("st\u{f8}rre enn det botten"))
+            .count();
+        assert_eq!(said, 1, "{:?}", notifier.sent());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_smaller_position_after_the_lock_is_still_the_bots_own() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("smaller");
+        std::env::set_var("STATE_DIR", &dir);
+        // The lock sold half of what the bot opened.
+        let (ex, config, mut owned) = sized_setup(0.1, 0.2);
+        let notifier = quiet();
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+        run_cycle(
+            &ex,
+            &config,
+            20,
+            &mut risk,
+            &notifier,
+            &quiet_params(),
+            no_wallet(),
+            &mut owned,
+        )
+        .await
+        .unwrap();
+        std::env::remove_var("STATE_DIR");
+        assert!(owned.has("ETHUSDC"), "the record stays");
+        assert!(
+            ex.log().iter().any(|c| c.starts_with("trigger Stop SELL")),
+            "managed as the bot's own: {:?}",
+            ex.log()
+        );
+        assert!(
+            !notifier
+                .sent()
+                .iter()
+                .any(|m| m.contains("st\u{f8}rre enn")),
+            "{:?}",
+            notifier.sent()
+        );
     }
 
     #[tokio::test]
@@ -6755,7 +6982,7 @@ mod tests {
             held.push(foreign_position("BTCUSDC", -0.1, 2_000.0)); // the bot's
         }
         let mut owned = Owned::default();
-        owned.mark("BTCUSDC", true).unwrap();
+        owned.mark("BTCUSDC", true, 1.0).unwrap();
         let mut config = test_config();
         pairs(&mut config, &["ETHUSDC", "BTCUSDC", "SOLUSDC"]);
         let settings = FuturesSettings {
@@ -6769,7 +6996,7 @@ mod tests {
         assert!(log.iter().any(|c| c == "leverage SOLUSDC 3"), "{log:?}");
         // The same position on the other side than recorded is not the bot's.
         let mut flipped = Owned::default();
-        flipped.mark("BTCUSDC", false).unwrap();
+        flipped.mark("BTCUSDC", false, 1.0).unwrap();
         let ex = Fake::default();
         ex.positions
             .lock()
@@ -6837,12 +7064,15 @@ mod tests {
         let log = ex.log();
         let seen = log.iter().position(|c| c.starts_with("record"));
         assert!(seen.is_some(), "an entry went out: {log:?}");
+        let order = &log[seen.unwrap() + 1];
+        assert!(order.starts_with("market BUY"), "{log:?}");
+        // The record holds the quantity of the order that follows it.
+        let qty = order.split(' ').nth(2).unwrap();
         assert_eq!(
             log[seen.unwrap()],
-            "record Some(\"ETHUSDC LONG\\n\")",
+            format!("record Some(\"ETHUSDC LONG {qty}\\n\")"),
             "{log:?}"
         );
-        assert!(log[seen.unwrap() + 1].starts_with("market BUY"), "{log:?}");
     }
 
     #[tokio::test]
@@ -7066,7 +7296,7 @@ mod tests {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = state_dir("unwritable");
         std::env::set_var("STATE_DIR", &dir);
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
         let ex = entry_fake();
         let notifier = quiet();
         let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
@@ -7096,17 +7326,17 @@ mod tests {
             .collect();
         assert_eq!(alerts.len(), 1, "{:?}", notifier.sent());
         assert!(alerts[0].contains("No new entries"), "{alerts:?}");
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_record_that_cannot_be_cleared_alerts_but_is_forgotten() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
         let dir = state_dir("unclearable");
         let mut owned = Owned::load(dir.join("missing-dir").join(OWNED_FILE));
-        owned.set.insert(("ETHUSDC".to_string(), true));
+        owned.set.insert("ETHUSDC".to_string(), (true, 1.0));
         let notifier = quiet();
         let ex = Fake::default();
         let mut risk = RiskManager::with_risk_per_trade(100.0, 0.02);
@@ -7129,14 +7359,15 @@ mod tests {
             .filter(|m| m.contains("Ownership record not saved"))
             .count();
         assert_eq!(alerts, 1, "{:?}", notifier.sent());
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_unreadable_record_is_reported_once() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNREAD_ALERTED.store(false, Ordering::SeqCst);
         let dir = state_dir("unreadable");
         // A directory where the file should be: a read error, not NotFound.
         let mut owned = Owned::load(dir.clone());
@@ -7146,10 +7377,16 @@ mod tests {
         assert!(owned.symbols().is_empty());
         assert!(Owned::load(dir.join("nothing")).take_read_error().is_none());
         let notifier = quiet();
-        ownership_alert(&notifier, "first").await;
-        ownership_alert(&notifier, "second").await;
-        assert_eq!(notifier.sent(), vec!["first".to_string()]);
-        OWNED_ALERTED.store(false, Ordering::SeqCst);
+        ownership_alert(&notifier, &OWNED_UNREAD_ALERTED, "first").await;
+        ownership_alert(&notifier, &OWNED_UNREAD_ALERTED, "second").await;
+        // "Not read" does not silence a later "not saved".
+        ownership_alert(&notifier, &OWNED_UNSAVED_ALERTED, "third").await;
+        assert_eq!(
+            notifier.sent(),
+            vec!["first".to_string(), "third".to_string()]
+        );
+        OWNED_UNREAD_ALERTED.store(false, Ordering::SeqCst);
+        OWNED_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
     }
 
     #[tokio::test]
@@ -7303,7 +7540,7 @@ mod tests {
     /// The bot's own ETHUSDC position, as `Owned` after it opened one.
     fn owned_eth() -> Owned {
         let mut owned = Owned::default();
-        owned.mark("ETHUSDC", true).unwrap();
+        owned.mark("ETHUSDC", true, 1_000.0).unwrap();
         owned
     }
 
