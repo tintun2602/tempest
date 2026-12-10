@@ -33,6 +33,15 @@ pub enum StrategyKind {
 /// One day of bars on the live 15m signal interval. A five-hour channel fired
 /// so often that trading costs, not the signal, decided the result.
 const BREAKOUT_LOOKBACK: usize = 96;
+
+/// Research: `LAB_BREAKOUT_BARS` overrides the channel length (up to 96).
+fn lookback() -> usize {
+    std::env::var("LAB_BREAKOUT_BARS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (4..=BREAKOUT_LOOKBACK).contains(n))
+        .unwrap_or(BREAKOUT_LOOKBACK)
+}
 // The channel plus the bar being evaluated must fit in the lab's signal
 // window (the 100 bars `main.rs` also requests), or the strategy never trades.
 const _: () = assert!(BREAKOUT_LOOKBACK < crate::lab::SIGNAL_WINDOW);
@@ -121,10 +130,11 @@ impl StrategyKind {
 fn breakout_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
     let price = snap.current_price;
     let n = bars.len();
-    if n < BREAKOUT_LOOKBACK + 1 {
+    let lb = lookback();
+    if n < lb + 1 {
         return ShortDecision::Hold;
     }
-    let channel_low = bars[n - 1 - BREAKOUT_LOOKBACK..n - 1]
+    let channel_low = bars[n - 1 - lb..n - 1]
         .iter()
         .map(|c| c.low)
         .fold(f64::MAX, f64::min);
@@ -173,12 +183,13 @@ fn short_with_atr_stop(snap: &IndicatorSnapshot) -> ShortDecision {
 fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSignal {
     let price = snap.current_price;
     let n = bars.len();
-    if n < BREAKOUT_LOOKBACK + 1 {
+    let lb = lookback();
+    if n < lb + 1 {
         return hold(symbol, snap, "not enough signal bars");
     }
     // The channel excludes the bar being evaluated, or a breakout could never
     // clear its own high.
-    let prior = &bars[n - 1 - BREAKOUT_LOOKBACK..n - 1];
+    let prior = &bars[n - 1 - lb..n - 1];
     let channel_high = prior.iter().map(|c| c.high).fold(f64::MIN, f64::max);
     let exit_low = bars[n.saturating_sub(1 + BREAKOUT_EXIT_LOOKBACK)..n - 1]
         .iter()
