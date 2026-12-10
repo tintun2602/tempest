@@ -470,6 +470,10 @@ fn simulate(
     let mut next_funding = 0usize;
     let mut trend_view: Vec<Candle> = Vec::with_capacity(TREND_WINDOW);
     let mut closed_hour = 0usize;
+    // Research ablation, off by default: `LAB_NO_SIGNAL_EXIT=1` keeps a trade
+    // open until its stop (or the end of the window) instead of closing it on
+    // the strategy's own exit signal.
+    let no_signal_exit = std::env::var("LAB_NO_SIGNAL_EXIT").is_ok_and(|v| v.trim() == "1");
 
     for j in 0..signal.len() {
         let bar = &signal[j];
@@ -571,7 +575,9 @@ fn simulate(
         for (k, &kind) in kinds.iter().enumerate() {
             match open[k] {
                 Some(pos) if pos.short => {
-                    if kind.evaluate_short(&snap, signal_view, params) == ShortDecision::Cover {
+                    if !no_signal_exit
+                        && kind.evaluate_short(&snap, signal_view, params) == ShortDecision::Cover
+                    {
                         let price = costs.buy_fill(bar.close);
                         let mut t = close(kind, &pos, price, false, bar, split_time, costs);
                         t.reason = "signal";
@@ -581,7 +587,7 @@ fn simulate(
                 }
                 Some(pos) => {
                     let decision = kind.evaluate("LAB", &snap, signal_view, params);
-                    if decision.signal == Signal::Sell {
+                    if !no_signal_exit && decision.signal == Signal::Sell {
                         let price = costs.sell_fill(bar.close);
                         let mut t = close(kind, &pos, price, false, bar, split_time, costs);
                         t.reason = "signal";
