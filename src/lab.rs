@@ -162,10 +162,18 @@ struct Feed {
 struct LabTrade {
     strategy: StrategyKind,
     short: bool,
+    entry_time: u64,
     exit_time: u64,
+    /// Fill price at entry and the stop the trade started with (research
+    /// output for `LAB_TRADES_CSV`).
+    entry_price: f64,
+    initial_stop: f64,
     /// Net return on account equity, after fees, slippage and funding.
     ret: f64,
     out_of_sample: bool,
+    /// How the trade ended: "stop", "target", "signal" or "end" (still open
+    /// at the last bar). Empty until `simulate` tags it.
+    reason: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +182,8 @@ struct OpenTrade {
     entry_time: u64,
     entry_price: f64,
     stop: f64,
+    /// The stop the trade was opened with; `stop` moves.
+    initial_stop: f64,
     target: f64,
     /// Share of equity committed.
     notional: f64,
@@ -239,6 +249,8 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
 
     let mut trades: Vec<LabTrade> = Vec::new();
     let mut feeds: Vec<Feed> = Vec::new();
+    // Research: one row per closed trade when `LAB_TRADES_CSV` names a file.
+    let mut csv = open_trades_csv();
     for symbol in &config.trading_pairs {
         let loaded = if venue.futures {
             load_futures(
@@ -270,6 +282,9 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
             &StrategyKind::ALL,
         );
         info!("lab {symbol}: {} trades across strategies", found.len());
+        if let Some(w) = csv.as_mut() {
+            write_trades_csv(w, symbol, &found);
+        }
         trades.extend(found);
         feeds.push(feed);
     }
@@ -281,6 +296,46 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
     print_buffer_grid(&report["buffer_grid"]);
     // One line the Trading department parses; keep the prefix stable.
     println!("LAB_REPORT {report}");
+}
+
+/// `LAB_TRADES_CSV=<path>`: create the file and write its header. Opt-in; the
+/// simulation does not read it.
+fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
+    use std::io::Write;
+    let path = std::env::var("LAB_TRADES_CSV").ok().filter(|p| !p.trim().is_empty())?;
+    match std::fs::File::create(&path) {
+        Ok(f) => {
+            let mut w = std::io::BufWriter::new(f);
+            let _ = writeln!(
+                w,
+                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop"
+            );
+            Some(w)
+        }
+        Err(e) => {
+            error!("lab: cannot create LAB_TRADES_CSV {path}: {e}");
+            None
+        }
+    }
+}
+
+fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrade]) {
+    for t in trades {
+        let _ = writeln!(
+            w,
+            "{symbol},{},{},{},{},{:e},{},{},{},{}",
+            t.strategy.name(),
+            if t.short { "short" } else { "long" },
+            t.entry_time,
+            t.exit_time,
+            t.ret,
+            t.out_of_sample,
+            t.reason,
+            t.entry_price,
+            t.initial_stop
+        );
+    }
+    let _ = w.flush();
 }
 
 async fn load_spot<M: MarketDataProvider>(
@@ -438,7 +493,9 @@ fn simulate(
             }
             if let Some((price, resting)) = exit_on_bar(pos, bar, params, costs) {
                 let (price, resting) = venue_fill(pos, price, resting, venue, costs);
-                trades.push(close(kinds[k], pos, price, resting, bar, split_time, costs));
+                let mut t = close(kinds[k], pos, price, resting, bar, split_time, costs);
+                t.reason = if resting { "target" } else { "stop" };
+                trades.push(t);
                 *slot = None;
             } else {
                 // Ratchet after the exit test, never before it.
@@ -516,7 +573,9 @@ fn simulate(
                 Some(pos) if pos.short => {
                     if kind.evaluate_short(&snap, signal_view, params) == ShortDecision::Cover {
                         let price = costs.buy_fill(bar.close);
-                        trades.push(close(kind, &pos, price, false, bar, split_time, costs));
+                        let mut t = close(kind, &pos, price, false, bar, split_time, costs);
+                        t.reason = "signal";
+                        trades.push(t);
                         open[k] = None;
                     }
                 }
@@ -524,7 +583,9 @@ fn simulate(
                     let decision = kind.evaluate("LAB", &snap, signal_view, params);
                     if decision.signal == Signal::Sell {
                         let price = costs.sell_fill(bar.close);
-                        trades.push(close(kind, &pos, price, false, bar, split_time, costs));
+                        let mut t = close(kind, &pos, price, false, bar, split_time, costs);
+                        t.reason = "signal";
+                        trades.push(t);
                         open[k] = None;
                     }
                 }
@@ -584,7 +645,9 @@ fn simulate(
                 } else {
                     costs.sell_fill(bar.close)
                 };
-                trades.push(close(kinds[k], pos, price, false, bar, split_time, costs));
+                let mut t = close(kinds[k], pos, price, false, bar, split_time, costs);
+                t.reason = "end";
+                trades.push(t);
             }
         }
     }
@@ -638,6 +701,7 @@ fn open_position(
         entry_time: bar.close_time,
         entry_price,
         stop,
+        initial_stop: stop,
         target,
         notional: (risk_per_trade / stop_pct).min(MAX_NOTIONAL_FRACTION * venue.leverage),
         extreme: entry_price,
@@ -976,9 +1040,13 @@ fn close(
     LabTrade {
         strategy,
         short: pos.short,
+        entry_time: pos.entry_time,
         exit_time: bar.close_time,
+        entry_price: pos.entry_price,
+        initial_stop: pos.initial_stop,
         ret: gross - fees - pos.funding + pos.realized,
         out_of_sample: pos.entry_time >= split_time,
+        reason: "",
     }
 }
 
@@ -1395,9 +1463,13 @@ mod tests {
         LabTrade {
             strategy,
             short: false,
+            entry_time: t,
             exit_time: t + 1,
+            entry_price: 0.0,
+            initial_stop: 0.0,
             ret,
             out_of_sample: oos,
+            reason: "",
         }
     }
 
@@ -1696,6 +1768,7 @@ mod tests {
             entry_time: 0,
             entry_price: 100.0,
             stop: 95.0,
+            initial_stop: 95.0,
             target: 110.0,
             notional: 0.5,
             extreme: 100.0,

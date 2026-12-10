@@ -69,6 +69,25 @@ pub async fn funding_rates(
 /// The CSV inside one archive zip, or `None` if the file is not published
 /// (before the symbol listed, or a day not yet archived).
 async fn fetch_csv(http: &reqwest::Client, url: &str) -> Result<Option<String>, String> {
+    // Research: `LAB_ARCHIVE_CACHE=<dir>` keeps downloaded archive files on
+    // disk. Only successful downloads are stored; results are unchanged.
+    let cache = std::env::var("LAB_ARCHIVE_CACHE")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| {
+            let name: String = url
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .collect();
+            std::path::Path::new(&d).join(name)
+        });
+    if let Some(path) = &cache {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(text) = unzip_first(&bytes) {
+                return Ok(Some(text));
+            }
+        }
+    }
     let resp = http
         .get(url)
         .send()
@@ -84,9 +103,14 @@ async fn fetch_csv(http: &reqwest::Client, url: &str) -> Result<Option<String>, 
         .bytes()
         .await
         .map_err(|e| format!("archive {url}: {e}"))?;
-    unzip_first(&bytes)
-        .map(Some)
-        .map_err(|e| format!("archive {url}: {e}"))
+    let text = unzip_first(&bytes).map_err(|e| format!("archive {url}: {e}"))?;
+    if let Some(path) = &cache {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, &bytes);
+    }
+    Ok(Some(text))
 }
 
 fn unzip_first(bytes: &[u8]) -> Result<String, String> {
