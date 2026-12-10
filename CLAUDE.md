@@ -48,13 +48,19 @@ at the mark (tightening only, so half of the best gain seen at the 5-minute poll
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
 **Whose position (2026-12-10):** the bot manages only positions it opened itself, remembered as
 `SYMBOL LONG|SHORT` in `/var/lib/tempest/owned-positions.txt` (written just before the entry order,
-cleared when the pair is flat again). Any other position on the four pairs is the owner's manual
-trade: the trading loop never touches it (no stop, no exit, no cancel, and orders resting on a flat
-pair without a record are left alone); it still counts toward `MAX_OPEN_POSITIONS` and gets the watch
-services below (Telegram status, stop guard, pyramid). The bot's own positions get the Telegram status
-too, without the SL/TP-moved messages. A manual add on a pair where the bot holds a position becomes
-part of the bot's trade; a manual trade opened on the same pair and side within one poll after the
-bot's own position closed is adopted. `FORCE_CLOSE=true` still closes everything.
+cleared when the pair is flat again; if it cannot be written the bot does not enter and says so once
+on Telegram). Any other position on the trading pairs is the owner's manual trade: the trading loop
+never touches it (no stop, no exit, no cancel, no leverage change at startup, and orders resting on a
+flat pair without a record are left alone); it still counts toward `MAX_OPEN_POSITIONS` and gets the
+watch services below (Telegram status, stop guard, pyramid). After its own position is gone the bot
+cancels only what is certainly its own: close-position stop/target orders on that position's closing
+side, one by one, never plain or sized orders (`cancel_own_leftovers`); `FORCE_CLOSE=true` still
+closes and cancels everything. The bot's own positions get the Telegram status too, without the
+new/closed/SL/TP messages it already sends itself; a stop-out is announced by the status. A manual
+add on a pair where the bot holds a position becomes part of the bot's trade; a manual trade opened
+on the same pair and side within one poll after the bot's own position closed is adopted. First
+deployed on a flat account, so nothing needed migrating; a position without a record is always
+treated as the owner's.
 `WATCH_ONLY=false` and `PAUSE_ENTRIES=false` (owner, 2026-12-10, «test og trade i vei»: the bot trades its own signals again; his manual trades had taken futures from ~950 to 66). Watch mode, `WATCH_ONLY=true` (owner, 2026-12-07 to 12-10): the bot only watches; on Telegram it sends the status of his own open positions (every `WATCH_STATUS_MIN`=60 minutes, on events: opened, closed, SL/TP changed, a 1 % move, on open/close, and a warning within 1 % of SL or 2 % of liquidation), signal alerts only with `WATCH_SIGNALS=true` (owner did not want them); its one write is his stop, tightening only: to the entry at `WATCH_BE_PCT`=3 % in his favour and from `WATCH_KEEP_FROM_PCT`=6 % keeping `WATCH_KEEP_PCT`=50 % of the gain (owner, 2026-12-07); and it scales into his winners: each further `WATCH_PYRAMID_STEP_PCT`=4 % his way it adds `WATCH_PYRAMID_SHARE`=0.75 (owner chose 75 %) of the most that keeps liquidation `WATCH_PYRAMID_LIQ_PCT`=5 % away, at most `WATCH_PYRAMID_MAX`=4 times (owner, 2026-12-07; 5 % and 3 before), adding only once the price has bounced `WATCH_PYRAMID_RETRACE_PCT`=1.5 % off the new extreme (owner, 2026-12-08), moving the stop so it keeps half of the gain made before the add (state in `pyramid-state.txt`); it opens no new trade, closes nothing, leaves his TP alone and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
