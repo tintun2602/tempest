@@ -45,11 +45,11 @@ block() { echo '```'; cat; echo '```'; }
     df -h / | tail -1
   } | block
   echo
-  echo "## Positions and stop/target orders (watch mode, read by the bot)"
+  echo "## Positions and stop/target orders (read by the bot)"
   if [[ -f /var/lib/tempest/bot/book.md ]]; then
     scrub < /var/lib/tempest/bot/book.md | block
   else
-    echo "Not written yet (only in watch mode)."
+    echo "Not written yet."
   fi
   echo
   echo "## Settings (no keys, secrets or tokens)"
