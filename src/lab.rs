@@ -168,6 +168,10 @@ struct LabTrade {
     /// output for `LAB_TRADES_CSV`).
     entry_price: f64,
     initial_stop: f64,
+    /// Fill price at exit and the best price move our way before the exit
+    /// bar, as a fraction of the entry (research output).
+    exit_price: f64,
+    peak_gain: f64,
     /// Net return on account equity, after fees, slippage and funding.
     ret: f64,
     out_of_sample: bool,
@@ -308,7 +312,7 @@ fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
             let mut w = std::io::BufWriter::new(f);
             let _ = writeln!(
                 w,
-                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop"
+                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop,exit_price,peak_gain"
             );
             Some(w)
         }
@@ -323,7 +327,7 @@ fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrad
     for t in trades {
         let _ = writeln!(
             w,
-            "{symbol},{},{},{},{},{:e},{},{},{},{}",
+            "{symbol},{},{},{},{},{:e},{},{},{},{},{},{}",
             t.strategy.name(),
             if t.short { "short" } else { "long" },
             t.entry_time,
@@ -332,7 +336,9 @@ fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrad
             t.out_of_sample,
             t.reason,
             t.entry_price,
-            t.initial_stop
+            t.initial_stop,
+            t.exit_price,
+            t.peak_gain
         );
     }
     let _ = w.flush();
@@ -1050,6 +1056,12 @@ fn close(
         exit_time: bar.close_time,
         entry_price: pos.entry_price,
         initial_stop: pos.initial_stop,
+        exit_price,
+        peak_gain: if pos.short {
+            (pos.entry_price - pos.extreme) / pos.entry_price
+        } else {
+            (pos.extreme - pos.entry_price) / pos.entry_price
+        },
         ret: gross - fees - pos.funding + pos.realized,
         out_of_sample: pos.entry_time >= split_time,
         reason: "",
@@ -1473,6 +1485,8 @@ mod tests {
             exit_time: t + 1,
             entry_price: 0.0,
             initial_stop: 0.0,
+            exit_price: 0.0,
+            peak_gain: 0.0,
             ret,
             out_of_sample: oos,
             reason: "",
