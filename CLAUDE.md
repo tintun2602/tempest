@@ -40,18 +40,18 @@ In git, `deploy/hetzner/settings.env` (wins over bot.env; change by pushing):
 ten pairs before that, so its numbers are not confirmed for these four), `MAX_OPEN_POSITIONS=2` (owner, 2026-12-07; 3 from 2026-11-20),
 `TREND_INTERVAL=1d`, `SIGNAL_INTERVAL=4h` (owner, 2026-11-07). Each position
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
-`BREAKEVEN_ROI_PCT=125`: at +125 % on margin (2.5 % at 50x) the stop moves to the entry
-(owner, 2026-12-07 with 50x; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
-`KEEP_PROFIT_PCT=50`, `KEEP_FROM_ROI_PCT=125` (owner, 2026-12-05; 125 = 2.5 % at 50x from 2026-12-07): from that ROI the stop keeps half of the gain
+`BREAKEVEN_ROI_PCT=75`: at +75 % on margin (2.5 % at 30x) the stop moves to the entry
+(owner, 2026-12-10 with 30x; 125 at 50x from 2026-12-07; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
+`KEEP_PROFIT_PCT=50`, `KEEP_FROM_ROI_PCT=75` (owner, 2026-12-05; 75 = 2.5 % at 30x from 2026-12-10): from that ROI the stop keeps half of the gain
 at the mark (tightening only, so half of the best gain seen at the 5-minute polls).
 `TRAILING_STOP_ATR=2` (owner, 2026-11-20; 3 from 2026-11-19): no fixed target; the stop trails the
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
-`WATCH_ONLY=true` (owner, 2026-12-07): the bot only watches; on Telegram it sends the status of his own open positions (every `WATCH_STATUS_MIN`=60 minutes, on events: opened, closed, SL/TP changed, a 1 % move, on open/close, and a warning within 1 % of SL or 2 % of liquidation), signal alerts only with `WATCH_SIGNALS=true` (owner did not want them); its one write is his stop, tightening only: to the entry at `WATCH_BE_PCT`=3 % in his favour and from `WATCH_KEEP_FROM_PCT`=6 % keeping `WATCH_KEEP_PCT`=50 % of the gain (owner, 2026-12-07); and it scales into his winners: each further `WATCH_PYRAMID_STEP_PCT`=4 % his way it adds `WATCH_PYRAMID_SHARE`=0.75 (owner chose 75 %) of the most that keeps liquidation `WATCH_PYRAMID_LIQ_PCT`=5 % away, at most `WATCH_PYRAMID_MAX`=4 times (owner, 2026-12-07; 5 % and 3 before), adding only once the price has bounced `WATCH_PYRAMID_RETRACE_PCT`=1.5 % off the new extreme (owner, 2026-12-08), moving the stop so it keeps half of the gain made before the add (state in `pyramid-state.txt`); it opens no new trade, closes nothing, leaves his TP alone and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
+`WATCH_ONLY=false` and `PAUSE_ENTRIES=false` (owner, 2026-12-10, «test og trade i vei»: the bot trades its own signals again; his manual trades had taken futures from ~950 to 66). Watch mode, `WATCH_ONLY=true` (owner, 2026-12-07 to 12-10): the bot only watches; on Telegram it sends the status of his own open positions (every `WATCH_STATUS_MIN`=60 minutes, on events: opened, closed, SL/TP changed, a 1 % move, on open/close, and a warning within 1 % of SL or 2 % of liquidation), signal alerts only with `WATCH_SIGNALS=true` (owner did not want them); its one write is his stop, tightening only: to the entry at `WATCH_BE_PCT`=3 % in his favour and from `WATCH_KEEP_FROM_PCT`=6 % keeping `WATCH_KEEP_PCT`=50 % of the gain (owner, 2026-12-07); and it scales into his winners: each further `WATCH_PYRAMID_STEP_PCT`=4 % his way it adds `WATCH_PYRAMID_SHARE`=0.75 (owner chose 75 %) of the most that keeps liquidation `WATCH_PYRAMID_LIQ_PCT`=5 % away, at most `WATCH_PYRAMID_MAX`=4 times (owner, 2026-12-07; 5 % and 3 before), adding only once the price has bounced `WATCH_PYRAMID_RETRACE_PCT`=1.5 % off the new extreme (owner, 2026-12-08), moving the stop so it keeps half of the gain made before the add (state in `pyramid-state.txt`); it opens no new trade, closes nothing, leaves his TP alone and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
 no long while it is over 75.
-`LEVERAGE=50` in settings.env (owner, 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=60` (owner, 2026-12-07; 40 before) with `RISK_STEPS=1000:35,2500:30,5000:25,10000:20` (owner, 2026-11-21: lower risk
+`LEVERAGE=30` in settings.env (owner, 2026-12-10; 50 from 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=40` (2026-12-10, owner left the choice; 60 from 2026-12-07, 40 before) with `RISK_STEPS=1000:35,2500:30,5000:25,10000:20` (owner, 2026-11-21: lower risk
 as the futures equity grows; 30 from 2026-11-14 evening, 20 earlier that day; was 80, which the margin cap held
 at about 58 % of equity per stop).
 
@@ -73,7 +73,7 @@ combine with `TOPUP_*`.
 
 In `/etc/tempest/bot.env` on the server: `MARKET=futures`,
 `STRATEGY=breakout`, `POLL_INTERVAL_SECONDS=300`, `LEVERAGE=20` (overridden by settings.env),
-`DAILY_DRAWDOWN_PCT=50`, secrets. Account ~75 USDC.
+`DAILY_DRAWDOWN_PCT=50`, secrets. Futures account ~66 USDC (2026-12-10).
 Binance key `jmy1…` is IP-restricted to the server, futures on, withdrawals
 off.
 
