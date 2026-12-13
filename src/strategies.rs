@@ -33,6 +33,26 @@ pub enum StrategyKind {
 /// One day of bars on the live 15m signal interval. A five-hour channel fired
 /// so often that trading costs, not the signal, decided the result.
 const BREAKOUT_LOOKBACK: usize = 96;
+
+/// The breakout channel in signal bars: `BREAKOUT_BARS` (owner, 2026-12-13,
+/// «jeg vil trade oftere») shortens it, `LAB_BREAKOUT_BARS` is the lab's older
+/// name for the same. Unset or out of range is the full `BREAKOUT_LOOKBACK`.
+fn lookback() -> usize {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    parse_lookback(
+        var("BREAKOUT_BARS")
+            .or_else(|| var("LAB_BREAKOUT_BARS"))
+            .as_deref(),
+    )
+}
+
+/// A channel shorter than 4 bars is noise; longer than `BREAKOUT_LOOKBACK`
+/// does not fit the signal window the loop and the lab read.
+fn parse_lookback(text: Option<&str>) -> usize {
+    text.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (4..=BREAKOUT_LOOKBACK).contains(n))
+        .unwrap_or(BREAKOUT_LOOKBACK)
+}
 // The channel plus the bar being evaluated must fit in the lab's signal
 // window (the 100 bars `main.rs` also requests), or the strategy never trades.
 const _: () = assert!(BREAKOUT_LOOKBACK < crate::lab::SIGNAL_WINDOW);
@@ -119,12 +139,16 @@ impl StrategyKind {
 /// Close below the lowest low of the channel while under EMA200; covered on a
 /// close above the recent high.
 fn breakout_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
+    breakout_short_over(snap, bars, lookback())
+}
+
+fn breakout_short_over(snap: &IndicatorSnapshot, bars: &[Candle], channel: usize) -> ShortDecision {
     let price = snap.current_price;
     let n = bars.len();
-    if n < BREAKOUT_LOOKBACK + 1 {
+    if n < channel + 1 {
         return ShortDecision::Hold;
     }
-    let channel_low = bars[n - 1 - BREAKOUT_LOOKBACK..n - 1]
+    let channel_low = bars[n - 1 - channel..n - 1]
         .iter()
         .map(|c| c.low)
         .fold(f64::MAX, f64::min);
@@ -171,14 +195,23 @@ fn short_with_atr_stop(snap: &IndicatorSnapshot) -> ShortDecision {
 }
 
 fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSignal {
+    breakout_over(symbol, snap, bars, lookback())
+}
+
+fn breakout_over(
+    symbol: &str,
+    snap: &IndicatorSnapshot,
+    bars: &[Candle],
+    channel: usize,
+) -> TradeSignal {
     let price = snap.current_price;
     let n = bars.len();
-    if n < BREAKOUT_LOOKBACK + 1 {
+    if n < channel + 1 {
         return hold(symbol, snap, "not enough signal bars");
     }
     // The channel excludes the bar being evaluated, or a breakout could never
     // clear its own high.
-    let prior = &bars[n - 1 - BREAKOUT_LOOKBACK..n - 1];
+    let prior = &bars[n - 1 - channel..n - 1];
     let channel_high = prior.iter().map(|c| c.high).fold(f64::MIN, f64::max);
     let exit_low = bars[n.saturating_sub(1 + BREAKOUT_EXIT_LOOKBACK)..n - 1]
         .iter()
@@ -197,7 +230,7 @@ fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSig
             symbol,
             snap,
             format!(
-                "Breakout: {price:.2} above {BREAKOUT_LOOKBACK}-bar high {channel_high:.2}, \
+                "Breakout: {price:.2} above {channel}-bar high {channel_high:.2}, \
                  above EMA200 {:.2}",
                 snap.ema_200
             ),
@@ -487,5 +520,73 @@ mod tests {
         no_atr.atr_14 = f64::NAN;
         let s = StrategyKind::Breakout.evaluate("X", &no_atr, &bars, &Default::default());
         assert_ne!(s.signal, Signal::Buy);
+    }
+
+    #[test]
+    fn the_channel_length_setting_is_read_within_bounds() {
+        assert_eq!(parse_lookback(None), BREAKOUT_LOOKBACK);
+        assert_eq!(parse_lookback(Some("48")), 48);
+        assert_eq!(parse_lookback(Some(" 36 ")), 36);
+        assert_eq!(parse_lookback(Some("4")), 4);
+        assert_eq!(parse_lookback(Some("96")), 96);
+        // Too short, too long for the signal window, or not a number: the default.
+        for bad in ["3", "0", "97", "200", "-12", "abc", "", "12.5"] {
+            assert_eq!(parse_lookback(Some(bad)), BREAKOUT_LOOKBACK, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_shorter_channel_forgets_an_old_high() {
+        // A high 60 bars back caps the full channel but not a 48-bar one.
+        let mut bars = flat_then(103.0);
+        let old = bars.len() - 1 - 60;
+        bars[old] = bar(old as u64, 99.0, 105.0, 100.0);
+        let full = breakout_over("X", &snap(103.0), &bars, BREAKOUT_LOOKBACK);
+        assert_eq!(full.signal, Signal::Hold);
+        let short = breakout_over("X", &snap(103.0), &bars, 48);
+        assert_eq!(short.signal, Signal::Buy);
+        assert!(
+            short.reasoning.contains("48-bar high"),
+            "{}",
+            short.reasoning
+        );
+        // The bar just inside the shorter channel still counts.
+        let mut edge = flat_then(103.0);
+        let inside = edge.len() - 1 - 48;
+        edge[inside] = bar(inside as u64, 99.0, 105.0, 100.0);
+        assert_eq!(
+            breakout_over("X", &snap(103.0), &edge, 48).signal,
+            Signal::Hold
+        );
+    }
+
+    #[test]
+    fn a_shorter_channel_forgets_an_old_low_on_the_short_side() {
+        let mut bars = flat_then(97.0);
+        let old = bars.len() - 1 - 60;
+        bars[old] = bar(old as u64, 95.0, 101.0, 100.0);
+        let mut below = snap(97.0);
+        below.ema_200 = 105.0;
+        assert_eq!(
+            breakout_short_over(&below, &bars, BREAKOUT_LOOKBACK),
+            ShortDecision::Hold
+        );
+        assert_eq!(
+            breakout_short_over(&below, &bars, 48),
+            ShortDecision::Enter { stop_loss: 100.0 }
+        );
+    }
+
+    #[test]
+    fn a_shorter_channel_needs_fewer_bars() {
+        let bars = flat_then(103.0);
+        let recent = &bars[bars.len() - 49..];
+        assert_eq!(
+            breakout_over("X", &snap(103.0), recent, 48).signal,
+            Signal::Buy
+        );
+        let s = breakout_over("X", &snap(103.0), &recent[1..], 48);
+        assert_eq!(s.signal, Signal::Hold);
+        assert_eq!(s.reasoning, "not enough signal bars");
     }
 }
