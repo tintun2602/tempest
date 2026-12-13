@@ -36,8 +36,9 @@ asks.
 ## Live settings
 
 In git, `deploy/hetzner/settings.env` (wins over bot.env; change by pushing):
-`TRADING_PAIRS` = BTC, ETH, BNB, XRP (owner, 2026-11-14 evening; the lab's
-ten pairs before that, so its numbers are not confirmed for these four), `MAX_OPEN_POSITIONS=2` (owner, 2026-12-07; 3 from 2026-11-20),
+`TRADING_PAIRS` = BTC, ETH, BNB, XRP, SOL, DOGE, ADA (2026-12-13, after the owner's «jeg vil trade oftere … finn på
+bedre forslag og deploy»; BTC, ETH, BNB, XRP only from 2026-11-14 evening by the owner's choice; the lab's ten pairs
+before that), `MAX_OPEN_POSITIONS=3` (2026-12-13, same request; 2 from 2026-12-07, 3 from 2026-11-20),
 `TREND_INTERVAL=1d`, `SIGNAL_INTERVAL=4h` (owner, 2026-11-07). Each position
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
 `BREAKEVEN_ROI_PCT=75`: at +75 % on margin (2.5 % at 30x) the stop moves to the entry
@@ -91,7 +92,7 @@ combine with `TOPUP_*`.
 
 In `/etc/tempest/bot.env` on the server: `MARKET=futures`,
 `STRATEGY=breakout`, `POLL_INTERVAL_SECONDS=300`, `LEVERAGE=20` (overridden by settings.env),
-`DAILY_DRAWDOWN_PCT=50`, secrets. Futures account ~66 USDC (2026-12-10).
+`DAILY_DRAWDOWN_PCT=50`, secrets. Futures account ~54 USDC (2026-12-13).
 Binance key `jmy1…` is IP-restricted to the server, futures on, withdrawals
 off.
 
@@ -138,6 +139,15 @@ included):**
   and loses the account in 19 %; at 40 % risk 24 % and 70 %; half kept at
   40 % risk 14 % and 81 %. Replayed in the real order of history almost no
   24-month start reaches 1000 at any setting, so read the 26 % as a ceiling.
+- More trades (2026-12-13, same lab, keep 15 %): per pair the edge is BNB
+  +0.24 R, DOGE +0.22, BTC +0.19, ETH +0.18, SOL +0.12, XRP +0.04, ADA +0.03,
+  AVAX -0.02, LINK -0.03, LTC -0.09. The seven live pairs give 9.2 signals a
+  month (7.7 taken with three slots) at +0.14 R, PF 1.68, +15 R a year; all
+  ten give 13.8 a month at +0.08 R. Shorter channels (72 to 12 bars), no 1h
+  gate, and 2h signals raise the count but cut the edge per trade (ruin at
+  20 % risk goes from about 30 % to 50-70 %); every 1h variant lost. The
+  channel length is a setting on the branch `more-trades` (`BREAKOUT_BARS`,
+  not in master) if the owner still wants more.
 - Lab use: USDC perpetuals start in 2024, so older windows need the USDT
   symbols; at `LEVERAGE` above about 5 the lab refuses most breakout entries
   (isolated liquidation inside the stop), so run it at 2 with
