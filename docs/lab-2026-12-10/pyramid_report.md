@@ -535,3 +535,288 @@ Outer: 120 resamples of the calendar months of the pool (an alternative history)
 * Number of comparisons: 27 variants x 8 sizing settings x 2 pools, picked from after seeing the results; the best-looking row of such a table is biased upward. The baseline itself was selected earlier from other sweeps on the same data. The variants share the same entries (the trades without an add are identical to BASE's: checked, max difference 4e-16 in R, same exit times in 100 % of the matched trades) and differ only in the 28-62 % of trades that get at least one add; slots and re-entries then change the later trades, so they are far from independent samples.
 * The step results are non-monotone (0.5 good, 1.0 weak, 1.5 in between), with 28-62 % of trades getting at least one add; I would not trust the ordering of the steps beyond "0.5 ATR shows the most total R".
 * Not covered: margin availability at 30x (see above), the 5-minute polling of the live bot against 4h bars in the lab (adds and stops in the lab trigger on bar extremes), funding on the larger positions beyond the lab's own accrual, slippage on adds larger than the lab's 5 bps, other pairs, other keep shares with pyramids, adds that are not equal parts, and the live partial fills. The lab's R model treats the add's profit as proportional to the entry equity (as the sizing does), which ignores that a growing account also grows the adds' absolute size.
+
+
+# Addendum 2026-12-14: sensitivity of stop rule S1 to the share kept
+
+**What was hard-coded and what I added.** S1's 0.5 was hard-coded (`0.5 * gain` in `add_to_winner`); the new lab flag `LAB_PYRAMID_KEEP` (default 0.5, no change when unset) sets it. For the live-timing question I added `LAB_PYRAMID_SAMEBAR` (lab only, unset = as before): the lab normally tests a stop set by an add only from the NEXT 4h bar, whereas live watches the mark every few minutes. Modes: 1 = the add bar's low (high for shorts) counts, 2 = only a close beyond the new stop counts, 3 = replay the bar's hourly candles (needs the hourly candles, which are loaded because the 1h gate is on): from the hour that reached the add level, a close beyond the stop in that hour or a low beyond it in a later hour of the same bar stops the trade at the stop price (or the hour's open if it gapped). Commits on `lab-trades`: 58cd3db, 4f48486, 4ce108a. Tests 353 passed, 0 failed, 1 ignored; clippy the same 3 warnings as before.
+
+**Setup as in the pyramid grid** (7 pairs, offsets 4/734/1464 + fillers 704/1434, step 0.5, N=2 and 3, LAB_PYRAMID_STOP=S1). The liquidation check (`LAB_PYRAMID_LIQ=f:3`) was applied in the sizing runs as for the ranking; it almost never fires on S1 (0-2 refused of 470-710 adds in every variant), the trade statistics are the unadjusted runs. Check: keep 0.5 reproduces the earlier `P2_0.5_S1` / `P3_0.5_S1` exactly (760 / 793 trades, +133.0 / +155.7 R). Full tables: `pyr_keep_tables_KS.md` (lab as is), `pyr_keep_tables_KSD.md` (hourly replay, mode 3), `pyr_keep_tables_KSC.md` (mode 2), `pyr_keep_tables_KSB.md` (mode 1).
+
+## Summary table (N=3; N=2 follows the same pattern, in the files)
+"Lab" = the lab as in the ranking (stop acts from the next bar); "hourly" = mode 3. P(goal 24m)/P(ruin 24m), max_open 3, same draws; BASE: all months f=0.30 37/57, f=0.20 46/30, 2023+ f=0.30 41/54, f=0.20 52/26.
+
+### Lab as is (stop acts from the next 4h bar): trade statistics (7 pairs, step 0.5, stop rule S1 with LAB_PYRAMID_KEEP = share of the pre-add gain kept; unadjusted runs, i.e. without the liquidation check)
+
+Stopped within k bars = share of adds whose trade ends by a stop (not a signal exit) within 1 / 2 / 6 four-hour bars after the add bar; "first add" = the same for the first add of each trade only.
+
+| variant | n | ≥1 add | all adds | win % | avg R | PF | total R | worst | p1 | avg R 2020-22 | 2023-24 | 2025-26 | adds | stopped ≤1 / ≤2 / ≤6 bars (all adds, %) | same, first add only |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BASE (no pyramid) | 666 | - | - | 66.1 | +0.137 | 1.68 | +91.6 | -1.1 | -1.04 | +0.117 | +0.113 | +0.191 | 0 | - | - |
+| N=2 keep 0.15 | 738 | 62 % | 62 % | 53.3 | +0.197 | 1.90 | +145.5 | -1.1 | -1.04 | +0.188 | +0.189 | +0.218 | 456 | 57 / 67 / 79 | 57 / 67 / 79 |
+| N=2 keep 0.25 | 739 | 62 % | 62 % | 58.1 | +0.200 | 1.91 | +147.4 | -1.1 | -1.04 | +0.190 | +0.189 | +0.223 | 456 | 59 / 68 / 79 | 59 / 68 / 79 |
+| N=2 keep 0.33 | 742 | 62 % | 62 % | 58.4 | +0.200 | 1.91 | +148.4 | -1.1 | -1.04 | +0.187 | +0.193 | +0.224 | 457 | 60 / 69 / 80 | 60 / 69 / 80 |
+| N=2 keep 0.5 | 760 | 62 % | 62 % | 58.3 | +0.175 | 1.80 | +133.0 | -1.1 | -1.04 | +0.165 | +0.146 | +0.222 | 470 | 64 / 72 / 82 | 64 / 72 / 82 |
+| N=2 keep 0.67 | 783 | 63 % | 63 % | 58.9 | +0.128 | 1.60 | +100.5 | -1.1 | -1.04 | +0.123 | +0.114 | +0.151 | 491 | 69 / 77 / 86 | 69 / 77 / 86 |
+| N=3 keep 0.15 | 764 | 62 % | 23 % | 52.9 | +0.218 | 1.99 | +166.3 | -1.1 | -1.04 | +0.219 | +0.205 | +0.231 | 645 | 50 / 63 / 82 | 57 / 71 / 86 |
+| N=3 keep 0.25 | 766 | 62 % | 22 % | 57.8 | +0.222 | 2.01 | +169.9 | -1.1 | -1.04 | +0.223 | +0.208 | +0.236 | 645 | 52 / 64 / 82 | 59 / 72 / 86 |
+| N=3 keep 0.33 | 768 | 62 % | 22 % | 58.2 | +0.228 | 2.04 | +175.4 | -1.1 | -1.04 | +0.228 | +0.221 | +0.237 | 643 | 53 / 66 / 83 | 60 / 73 / 87 |
+| N=3 keep 0.5 | 793 | 62 % | 20 % | 58.4 | +0.196 | 1.90 | +155.7 | -1.1 | -1.04 | +0.222 | +0.171 | +0.195 | 648 | 60 / 75 / 88 | 64 / 80 / 91 |
+| N=3 keep 0.67 | 817 | 62 % | 18 % | 58.6 | +0.142 | 1.65 | +116.3 | -1.1 | -1.04 | +0.164 | +0.146 | +0.111 | 653 | 66 / 81 / 92 | 69 / 85 / 94 |
+
+### Adds refused by the liquidation check in the sizing runs (LAB_PYRAMID_LIQ=f:3, equity shared by 3, as in the ranking runs)
+
+| variant | f=0.30 refused / adds filled | f=0.20 refused / adds filled |
+|---|---|---|
+| N=2 keep 0.15 | 0 / 456 | 0 / 456 |
+| N=2 keep 0.25 | 0 / 456 | 0 / 456 |
+| N=2 keep 0.33 | 0 / 457 | 0 / 457 |
+| N=2 keep 0.5 | 0 / 470 | 0 / 470 |
+| N=2 keep 0.67 | 0 / 491 | 0 / 491 |
+| N=3 keep 0.15 | 1 / 644 | 0 / 645 |
+| N=3 keep 0.25 | 1 / 644 | 0 / 645 |
+| N=3 keep 0.33 | 1 / 642 | 0 / 643 |
+| N=3 keep 0.5 | 0 / 648 | 0 / 648 |
+| N=3 keep 0.67 | 0 / 653 | 0 / 653 |
+
+**Sizing, pool all, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 27/47, 22 | 37/57, 12 |
+| N=2 keep 0.15 | 31/56, 12 | 37/61, 11 |
+| N=2 keep 0.25 | 31/55, 12 | 37/61, 11 |
+| N=2 keep 0.33 | 31/55, 12 | 37/61, 11 |
+| N=2 keep 0.5 | 33/52, 12 | 40/58, 11 |
+| N=2 keep 0.67 | 24/59, 12 | 30/66, 11 |
+| N=3 keep 0.15 | 32/57, 12 | 36/63, 11 |
+| N=3 keep 0.25 | 32/57, 12 | 37/62, 11 |
+| N=3 keep 0.33 | 36/53, 12 | 41/58, 11 |
+| N=3 keep 0.5 | 37/51, 12 | 43/56, 11 |
+| N=3 keep 0.67 | 28/58, 12 | 34/64, 11 |
+
+**Sizing, pool all, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 22/21, 123 | 46/30, 255 |
+| N=2 keep 0.15 | 30/31, 107 | 49/41, 154 |
+| N=2 keep 0.25 | 30/31, 110 | 49/40, 168 |
+| N=2 keep 0.33 | 31/30, 112 | 49/40, 183 |
+| N=2 keep 0.5 | 32/28, 142 | 53/36, 279 |
+| N=2 keep 0.67 | 23/32, 72 | 40/43, 62 |
+| N=3 keep 0.15 | 33/33, 107 | 51/41, 154 |
+| N=3 keep 0.25 | 34/32, 117 | 52/39, 212 |
+| N=3 keep 0.33 | 36/30, 136 | 54/37, 321 |
+| N=3 keep 0.5 | 37/28, 163 | 56/35, 405 |
+| N=3 keep 0.67 | 28/31, 86 | 46/41, 91 |
+
+**Sizing, pool 2023+, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 30/46, 30 | 41/54, 12 |
+| N=2 keep 0.15 | 31/57, 12 | 36/62, 11 |
+| N=2 keep 0.25 | 30/58, 11 | 36/63, 11 |
+| N=2 keep 0.33 | 31/56, 12 | 36/62, 11 |
+| N=2 keep 0.5 | 31/56, 12 | 37/62, 11 |
+| N=2 keep 0.67 | 23/62, 11 | 28/69, 11 |
+| N=3 keep 0.15 | 29/62, 11 | 33/66, 11 |
+| N=3 keep 0.25 | 29/62, 11 | 33/66, 11 |
+| N=3 keep 0.33 | 32/57, 12 | 37/62, 11 |
+| N=3 keep 0.5 | 30/59, 12 | 35/64, 11 |
+| N=3 keep 0.67 | 24/63, 11 | 29/69, 11 |
+
+**Sizing, pool 2023+, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 25/19, 147 | 52/26, 373 |
+| N=2 keep 0.15 | 31/33, 98 | 49/42, 103 |
+| N=2 keep 0.25 | 30/33, 102 | 49/41, 110 |
+| N=2 keep 0.33 | 32/31, 114 | 50/40, 149 |
+| N=2 keep 0.5 | 32/33, 112 | 50/40, 129 |
+| N=2 keep 0.67 | 22/36, 64 | 39/46, 31 |
+| N=3 keep 0.15 | 32/36, 87 | 48/44, 62 |
+| N=3 keep 0.25 | 32/35, 90 | 48/43, 75 |
+| N=3 keep 0.33 | 35/33, 111 | 51/41, 127 |
+| N=3 keep 0.5 | 31/34, 94 | 48/43, 78 |
+| N=3 keep 0.67 | 24/37, 65 | 40/47, 25 |
+
+
+### Hourly replay (mode 3): trade statistics
+
+
+### Sizing, lab as is
+**Sizing, pool all, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 27/47, 22 | 37/57, 12 |
+| N=2 keep 0.15 | 31/56, 12 | 37/61, 11 |
+| N=2 keep 0.25 | 31/55, 12 | 37/61, 11 |
+| N=2 keep 0.33 | 31/55, 12 | 37/61, 11 |
+| N=2 keep 0.5 | 33/52, 12 | 40/58, 11 |
+| N=2 keep 0.67 | 24/59, 12 | 30/66, 11 |
+| N=3 keep 0.15 | 32/57, 12 | 36/63, 11 |
+| N=3 keep 0.25 | 32/57, 12 | 37/62, 11 |
+| N=3 keep 0.33 | 36/53, 12 | 41/58, 11 |
+| N=3 keep 0.5 | 37/51, 12 | 43/56, 11 |
+| N=3 keep 0.67 | 28/58, 12 | 34/64, 11 |
+
+**Sizing, pool all, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 22/21, 123 | 46/30, 255 |
+| N=2 keep 0.15 | 30/31, 107 | 49/41, 154 |
+| N=2 keep 0.25 | 30/31, 110 | 49/40, 168 |
+| N=2 keep 0.33 | 31/30, 112 | 49/40, 183 |
+| N=2 keep 0.5 | 32/28, 142 | 53/36, 279 |
+| N=2 keep 0.67 | 23/32, 72 | 40/43, 62 |
+| N=3 keep 0.15 | 33/33, 107 | 51/41, 154 |
+| N=3 keep 0.25 | 34/32, 117 | 52/39, 212 |
+| N=3 keep 0.33 | 36/30, 136 | 54/37, 321 |
+| N=3 keep 0.5 | 37/28, 163 | 56/35, 405 |
+| N=3 keep 0.67 | 28/31, 86 | 46/41, 91 |
+
+**Sizing, pool 2023+, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 30/46, 30 | 41/54, 12 |
+| N=2 keep 0.15 | 31/57, 12 | 36/62, 11 |
+| N=2 keep 0.25 | 30/58, 11 | 36/63, 11 |
+| N=2 keep 0.33 | 31/56, 12 | 36/62, 11 |
+| N=2 keep 0.5 | 31/56, 12 | 37/62, 11 |
+| N=2 keep 0.67 | 23/62, 11 | 28/69, 11 |
+| N=3 keep 0.15 | 29/62, 11 | 33/66, 11 |
+| N=3 keep 0.25 | 29/62, 11 | 33/66, 11 |
+| N=3 keep 0.33 | 32/57, 12 | 37/62, 11 |
+| N=3 keep 0.5 | 30/59, 12 | 35/64, 11 |
+| N=3 keep 0.67 | 24/63, 11 | 29/69, 11 |
+
+**Sizing, pool 2023+, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 25/19, 147 | 52/26, 373 |
+| N=2 keep 0.15 | 31/33, 98 | 49/42, 103 |
+| N=2 keep 0.25 | 30/33, 102 | 49/41, 110 |
+| N=2 keep 0.33 | 32/31, 114 | 50/40, 149 |
+| N=2 keep 0.5 | 32/33, 112 | 50/40, 129 |
+| N=2 keep 0.67 | 22/36, 64 | 39/46, 31 |
+| N=3 keep 0.15 | 32/36, 87 | 48/44, 62 |
+| N=3 keep 0.25 | 32/35, 90 | 48/43, 75 |
+| N=3 keep 0.33 | 35/33, 111 | 51/41, 127 |
+| N=3 keep 0.5 | 31/34, 94 | 48/43, 78 |
+| N=3 keep 0.67 | 24/37, 65 | 40/47, 25 |
+
+
+### Sizing, hourly replay
+**Sizing, pool all, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 27/47, 22 | 37/57, 12 |
+| N=2 keep 0.15 | 33/53, 12 | 39/59, 11 |
+| N=2 keep 0.25 | 33/52, 12 | 40/58, 11 |
+| N=2 keep 0.33 | 33/55, 12 | 39/59, 11 |
+| N=2 keep 0.5 | 38/48, 21 | 45/53, 12 |
+| N=2 keep 0.67 | 31/52, 12 | 38/59, 11 |
+| N=3 keep 0.15 | 32/56, 12 | 37/62, 11 |
+| N=3 keep 0.25 | 32/57, 12 | 37/62, 11 |
+| N=3 keep 0.33 | 33/56, 12 | 37/61, 11 |
+| N=3 keep 0.5 | 39/48, 17 | 45/53, 12 |
+| N=3 keep 0.67 | 33/55, 12 | 38/60, 11 |
+
+**Sizing, pool all, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 22/21, 123 | 46/30, 255 |
+| N=2 keep 0.15 | 33/28, 127 | 52/36, 299 |
+| N=2 keep 0.25 | 34/27, 132 | 53/35, 327 |
+| N=2 keep 0.33 | 34/26, 143 | 54/35, 359 |
+| N=2 keep 0.5 | 39/21, 236 | 61/27, 1011 |
+| N=2 keep 0.67 | 30/24, 139 | 51/33, 315 |
+| N=3 keep 0.15 | 34/30, 134 | 52/39, 252 |
+| N=3 keep 0.25 | 34/30, 143 | 52/38, 262 |
+| N=3 keep 0.33 | 35/28, 149 | 53/36, 312 |
+| N=3 keep 0.5 | 42/20, 263 | 62/27, 1198 |
+| N=3 keep 0.67 | 34/24, 146 | 54/33, 395 |
+
+**Sizing, pool 2023+, entry risk f=0.30, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 30/46, 30 | 41/54, 12 |
+| N=2 keep 0.15 | 35/52, 12 | 41/57, 11 |
+| N=2 keep 0.25 | 34/53, 12 | 41/58, 11 |
+| N=2 keep 0.33 | 33/54, 12 | 39/60, 11 |
+| N=2 keep 0.5 | 37/50, 12 | 43/56, 11 |
+| N=2 keep 0.67 | 30/55, 12 | 37/61, 11 |
+| N=3 keep 0.15 | 31/58, 12 | 36/63, 11 |
+| N=3 keep 0.25 | 30/59, 11 | 36/64, 11 |
+| N=3 keep 0.33 | 30/59, 11 | 34/65, 11 |
+| N=3 keep 0.5 | 34/54, 12 | 40/59, 11 |
+| N=3 keep 0.67 | 34/54, 12 | 40/59, 11 |
+
+**Sizing, pool 2023+, entry risk f=0.20, max_open 3** (cell = P(goal)/P(ruin) %, median final equity; same draws as the ranking)
+
+| variant | 12 months | 24 months |
+|---|---|---|
+| BASE | 25/19, 147 | 52/26, 373 |
+| N=2 keep 0.15 | 36/27, 153 | 56/35, 352 |
+| N=2 keep 0.25 | 36/27, 153 | 56/35, 359 |
+| N=2 keep 0.33 | 37/27, 167 | 57/34, 427 |
+| N=2 keep 0.5 | 39/23, 223 | 60/30, 792 |
+| N=2 keep 0.67 | 32/26, 144 | 54/34, 320 |
+| N=3 keep 0.15 | 36/31, 135 | 54/39, 231 |
+| N=3 keep 0.25 | 36/30, 129 | 53/39, 204 |
+| N=3 keep 0.33 | 34/30, 131 | 53/39, 215 |
+| N=3 keep 0.5 | 37/26, 177 | 57/33, 529 |
+| N=3 keep 0.67 | 36/25, 173 | 57/32, 515 |
+
+
+### Total R minus BASE (95 % month-block interval): lab as is, then hourly replay
+
+
+
+| variant | total R minus BASE |
+|---|---|
+| N=2 keep 0.15 | +53.9 [+8.4, +101.2]* |
+| N=2 keep 0.25 | +55.9 [+10.2, +102.9]* |
+| N=2 keep 0.33 | +56.8 [+11.4, +103.3]* |
+| N=2 keep 0.5 | +41.5 [+2.8, +81.9]* |
+| N=2 keep 0.67 | +9.0 [-27.5, +46.5] |
+| N=3 keep 0.15 | +74.8 [+22.2, +129.4]* |
+| N=3 keep 0.25 | +78.3 [+26.5, +132.4]* |
+| N=3 keep 0.33 | +83.9 [+31.3, +138.8]* |
+| N=3 keep 0.5 | +64.2 [+12.2, +121.4]* |
+| N=3 keep 0.67 | +24.8 [-26.0, +76.8] |
+
+
+
+| variant | total R minus BASE |
+|---|---|
+| N=2 keep 0.15 | +55.7 [+11.5, +102.3]* |
+| N=2 keep 0.25 | +59.0 [+14.1, +107.1]* |
+| N=2 keep 0.33 | +62.2 [+17.3, +110.0]* |
+| N=2 keep 0.5 | +60.0 [+20.0, +103.6]* |
+| N=2 keep 0.67 | +32.7 [-8.2, +78.9] |
+| N=3 keep 0.15 | +78.1 [+23.4, +138.6]* |
+| N=3 keep 0.25 | +80.4 [+25.9, +140.9]* |
+| N=3 keep 0.33 | +77.7 [+27.1, +132.3]* |
+| N=3 keep 0.5 | +74.5 [+26.0, +129.7]* |
+| N=3 keep 0.67 | +31.4 [-8.8, +73.1] |
+
+
+## Reading (no recommendation)
+
+* **How often does the tight stop end the trade at once?** Share of adds whose trade ends by a stop within one 4h bar after the add: lab as is, N=3: keep 0.15 / 0.25 / 0.33 / 0.5 / 0.67 = 50 / 52 / 53 / 60 / 66 %, within 6 bars 82 / 82 / 83 / 88 / 92 %; N=2: 57 / 59 / 60 / 64 / 69 %. With the hourly replay (stop acting inside the add bar): N=3 63 / 65 / 69 / 76 / 84 % within one bar, N=2 67 / 68 / 70 / 72 / 78 %. So most adds end quickly under every share, and more often the higher the share; many of those are small winners (win rate 53-73 % because the stop sits above the entry).
+* **Live timing is the larger uncertainty than the share.** If the stop is allowed to act inside the add bar the result depends on the intrabar order, which 4h bars cannot give: assuming the bar's low came AFTER the add (mode 1, worst case) stops out about 99-100 % of adds and the pyramid loses (total R -37 to -116, avg R about -0.04 to -0.11 per trade); counting only closes beyond the stop (mode 2, a lower bound on stop-outs) gives +158 to +217 R; the hourly replay (mode 3, the best proxy available) gives +123 to +172 R for N=2 and 3, against +100 to +175 in the lab as is and BASE +91.6. Mode 3 itself still misses lows inside the add hour, so live could stop out somewhat more often than mode 3; I did not measure by how much. The mode-1 bound is extreme and not a forecast (bar lows usually come before the add).
+* **Is the result flat across the shares or is there a best region?** Total R (lab as is): N=3 +74.8 / +78.3 / +83.9 / +64.2 / +24.8 over BASE for keep 0.15 / 0.25 / 0.33 / 0.5 / 0.67; N=2 +53.9 / +55.9 / +56.8 / +41.5 / +9.0. Hourly replay: N=3 +78.1 / +80.4 / +77.7 / +74.5 / +31.4; N=2 +55.7 / +59.0 / +62.2 / +60.0 / +32.7. So total R is flat from 0.15 to 0.5 (differences of 5-20 R, inside the intervals, which are about +/-50 R wide) and clearly lower at 0.67 (intervals include 0 in both treatments). The avg R by period is positive in all three periods for 0.15 to 0.5 in the lab as is and in the hourly replay; at 0.67 2025-26 avg R falls (N=3 lab +0.111, hourly +0.123, against +0.19 to +0.27 for the lower shares).
+* **Sizing:** it is also flat for 0.15-0.33 and tends to favour 0.5 in the all-months pool: P(goal 24m), f=0.30, max_open 3, all months, lab as is, N=3: 36 / 37 / 41 / 43 / 34 % (ruin 63 / 62 / 58 / 56 / 64); hourly replay 37 / 37 / 37 / 45 / 38 (ruin 62 / 62 / 61 / 53 / 60). f=0.20 all months, N=3 lab as is 51 / 52 / 54 / 56 / 46 (ruin 41 / 39 / 37 / 35 / 41), hourly 52 / 52 / 53 / 62 / 54 (ruin 39 / 38 / 36 / 27 / 33). In the 2023+ pool there is no clear order (N=3 f=0.30 lab: 33 / 33 / 37 / 35 / 29; hourly 36 / 36 / 34 / 40 / 40; BASE 41), BASE (41) stays ahead of every share in the lab as is; in the hourly replay only N=2 keep 0.5 (43) edges ahead of it.
+* **Is a lower share safer or riskier than 0.5?** Not safer in these runs. Lower shares leave the stop further from the price, but P(ruin 24m) is the same or higher than at 0.5 (all months, N=3, f=0.20: 41 / 39 / 37 % for 0.15 / 0.25 / 0.33 against 35 % at 0.5 in the lab; 39 / 38 / 36 against 27 % in the hourly replay; N=2 the same direction), and the worst trade is -1.1 R for every share. The only share that is clearly worse on both total R and P(goal) is 0.67. The differences between 0.15, 0.25, 0.33 and 0.5 in P(goal) are 1-8 points, within the double-bootstrap uncertainty found for the main ranking (+/-10 points or more), so I would call 0.25-0.5 one flat region with 0.5 slightly ahead on sizing and 0.33 slightly ahead on total R in the lab as is, and 0.67 outside it.
+* **Caveats:** 10 variants x 3 treatments x 8 sizing cells on the same data (selection bias on whichever row looks best); the variants share their entries; hourly replay is a proxy for 5-minute polling; live adds are also limited by margin availability, not modelled.
