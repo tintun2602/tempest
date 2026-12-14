@@ -507,7 +507,8 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
             }
             continue;
         }
-        let entries_allowed = !risk.halted && !entries_paused() && open < config.max_open_positions;
+        let adds_allowed = !risk.halted && !entries_paused();
+        let entries_allowed = adds_allowed && open < config.max_open_positions;
         match manage_symbol(
             ex,
             config,
@@ -515,6 +516,7 @@ async fn run_cycle<E: FuturesExchange, W: WalletExchange>(
             symbol,
             pos,
             entries_allowed,
+            adds_allowed,
             notifier,
             params,
             owned,
@@ -629,6 +631,7 @@ async fn ownership_alert(notifier: &Notifier, once: &AtomicBool, text: &str) {
 /// Forget the record of `symbol`. A failed write is an alert, not a stop:
 /// memory is cleared anyway.
 async fn clear_record(owned: &mut Owned, symbol: &str, notifier: &Notifier) {
+    own_pyramid_forget(symbol);
     if let Err(e) = owned.clear(symbol) {
         warn!("{symbol}: ownership record not updated: {e}");
         ownership_alert(
@@ -771,6 +774,384 @@ async fn cancel_own_leftovers<E: FuturesExchange>(
     Ok(())
 }
 
+const OWN_PYRAMID_FILE: &str = "own-pyramid.txt";
+
+/// `PYRAMID_PARTS` and friends: scale into the bot's own winners, in equal
+/// parts. Off unless `PYRAMID_PARTS` is 2 or more (5 at most).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OwnPyramid {
+    /// Parts in all, the entry included.
+    parts: u32,
+    /// Further daily ATRs (at entry) between adds.
+    step_atr: f64,
+    /// Share of the gain made before an add that the stop keeps.
+    keep: f64,
+    /// An add may not take the notional above this many times the equity.
+    max_x: f64,
+}
+
+impl OwnPyramid {
+    fn from_env() -> Option<Self> {
+        let num = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let parts = std::env::var("PYRAMID_PARTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        if parts < 2 {
+            return None;
+        }
+        Some(Self {
+            parts: parts.min(5),
+            step_atr: num("PYRAMID_STEP_ATR").filter(|v| *v > 0.0).unwrap_or(0.5),
+            keep: num("PYRAMID_KEEP_PCT").unwrap_or(50.0).clamp(0.0, 95.0) / 100.0,
+            max_x: num("PYRAMID_MAX_X").filter(|v| *v > 0.0).unwrap_or(10.0),
+        })
+    }
+}
+
+/// One owned position being scaled: the first fill and what the adds are
+/// measured from. Line: `SYMBOL LONG|SHORT first_price atr first_qty adds`.
+#[derive(Debug, Clone, PartialEq)]
+struct OwnLeg {
+    symbol: String,
+    short: bool,
+    first_price: f64,
+    atr: f64,
+    first_qty: f64,
+    adds: u32,
+}
+
+fn own_pyramid_load(file: &std::path::Path) -> Vec<OwnLeg> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("{}: not read: {e}", file.display());
+            }
+            return Vec::new();
+        }
+    };
+    let mut legs: Vec<OwnLeg> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let leg = match f.as_slice() {
+            [sym, side @ ("LONG" | "SHORT"), price, atr, qty, adds] => {
+                let pos = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+                match (pos(price), pos(atr), pos(qty), adds.parse::<u32>().ok()) {
+                    (Some(first_price), Some(atr), Some(first_qty), Some(adds)) => Some(OwnLeg {
+                        symbol: sym.to_string(),
+                        short: *side == "SHORT",
+                        first_price,
+                        atr,
+                        first_qty,
+                        adds,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match leg {
+            Some(l) => {
+                legs.retain(|o| o.symbol != l.symbol);
+                legs.push(l);
+            }
+            None => warn!("{}: ignoring line {line:?}", file.display()),
+        }
+    }
+    legs
+}
+
+/// Write `text` to `path` through a temporary file, so a crash leaves the old
+/// or the new file and never half of one.
+fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn own_pyramid_save(file: &std::path::Path, legs: &[OwnLeg]) -> Result<(), String> {
+    let text: String = legs
+        .iter()
+        .map(|l| {
+            format!(
+                "{} {} {} {} {} {}\n",
+                l.symbol,
+                if l.short { "SHORT" } else { "LONG" },
+                l.first_price,
+                l.atr,
+                l.first_qty,
+                l.adds
+            )
+        })
+        .collect();
+    write_atomic(file, &text)
+}
+
+/// Drop the line of `symbol`, when there is one. Nothing is written when the
+/// feature never made a file.
+fn own_pyramid_forget(symbol: &str) {
+    let file = crate::risk::state_dir_from_env().join(OWN_PYRAMID_FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| l.split_whitespace().next() != Some(symbol))
+        .collect();
+    if kept.len() != text.lines().count() {
+        let body: String = kept.iter().map(|l| format!("{l}\n")).collect();
+        if let Err(e) = write_atomic(&file, &body) {
+            warn!("{symbol}: scaling state not cleared: {e}");
+        }
+    }
+}
+
+/// After an entry: remember its fill price, quantity and the ATR its stop
+/// used, so the adds can be measured from them. No state (and so no adds)
+/// when the position cannot be read back.
+async fn own_pyramid_start<E: FuturesExchange>(ex: &E, symbol: &str, short: bool, atr: f64) {
+    let positions = match ex.positions().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("{symbol}: scaling not started, position not read: {e}");
+            return;
+        }
+    };
+    let Some(p) = positions
+        .iter()
+        .find(|p| p.symbol == symbol && p.amount != 0.0 && p.is_short() == short)
+    else {
+        warn!("{symbol}: scaling not started, no position to measure from");
+        return;
+    };
+    let (price, qty) = (p.entry_price, p.amount.abs());
+    if !(price > 0.0 && qty > 0.0 && atr.is_finite() && atr > 0.0) {
+        warn!("{symbol}: scaling not started: price {price}, quantity {qty}, ATR {atr}");
+        return;
+    }
+    let file = crate::risk::state_dir_from_env().join(OWN_PYRAMID_FILE);
+    let mut legs = own_pyramid_load(&file);
+    legs.retain(|l| l.symbol != symbol);
+    legs.push(OwnLeg {
+        symbol: symbol.to_string(),
+        short,
+        first_price: price,
+        atr,
+        first_qty: qty,
+        adds: 0,
+    });
+    if let Err(e) = own_pyramid_save(&file, &legs) {
+        warn!("{symbol}: scaling state not saved, no adds on this position: {e}");
+    }
+}
+
+/// The new average entry after `add_qty` filled at `fill`, and the stop that
+/// keeps `keep` of the gain made before the add (the owner's pyramid rule):
+/// the average less (short) or plus (long) `keep x before / total`, as long
+/// as that is on the far side of the mark, else the average itself.
+fn own_add_stop(
+    short: bool,
+    qty: f64,
+    entry: f64,
+    mark: f64,
+    add_qty: f64,
+    fill: f64,
+    keep: f64,
+) -> (f64, f64) {
+    let total = qty + add_qty;
+    let avg = (qty * entry + add_qty * fill) / total;
+    let before = qty * (entry - mark).abs();
+    let locked = keep * before / total;
+    let wanted = if short { avg - locked } else { avg + locked };
+    let level = if (short && wanted > mark) || (!short && wanted < mark) {
+        wanted
+    } else {
+        avg
+    };
+    (avg, level)
+}
+
+/// One add to an owned winner when the mark has moved a further step. Only a
+/// rate limit or a position left without a stop is an error.
+async fn own_pyramid_add<E: FuturesExchange>(
+    ex: &E,
+    filters: &SymbolFilters,
+    pos: &FuturesPosition,
+    rule: &OwnPyramid,
+    notifier: &Notifier,
+    owned: &mut Owned,
+) -> Result<(), String> {
+    let symbol = pos.symbol.as_str();
+    let short = pos.is_short();
+    let file = crate::risk::state_dir_from_env().join(OWN_PYRAMID_FILE);
+    let mut legs = own_pyramid_load(&file);
+    let Some(i) = legs
+        .iter()
+        .position(|l| l.symbol == symbol && l.short == short)
+    else {
+        return Ok(());
+    };
+    let leg = legs[i].clone();
+    if leg.adds + 1 >= rule.parts {
+        return Ok(());
+    }
+    let mark = pos.mark_price;
+    let distance = f64::from(leg.adds + 1) * rule.step_atr * leg.atr;
+    let due = mark > 0.0
+        && if short {
+            mark <= leg.first_price - distance
+        } else {
+            mark >= leg.first_price + distance
+        };
+    if !due {
+        return Ok(());
+    }
+    let Some((recorded_short, recorded)) = owned.entry_of(symbol) else {
+        return Ok(());
+    };
+    if recorded_short != short {
+        return Ok(());
+    }
+    let step = leg.adds + 1;
+    let label = if short { "SHORT" } else { "LONG" };
+    // Whatever happens next, this step is used: no retry every cycle.
+    let use_step = |legs: &mut Vec<OwnLeg>| -> Result<(), String> {
+        legs[i].adds = step;
+        own_pyramid_save(&file, legs)
+    };
+
+    let equity = ex.account().await?.equity;
+    let held = pos.amount.abs();
+    // Equal notional parts, capped at PYRAMID_MAX_X times the equity.
+    let room = (rule.max_x * equity - held * mark) / mark;
+    let wanted_qty = (leg.first_qty * leg.first_price / mark).min(room);
+    let qty = filters.round_quantity(wanted_qty.max(0.0));
+    if let Err(e) = filters.check_order(qty, mark) {
+        info!("{symbol}: add {step}/{} skipped: {e}", rule.parts - 1);
+        if let Err(e) = use_step(&mut legs) {
+            warn!("{symbol}: scaling state not saved: {e}");
+        }
+        return Ok(());
+    }
+
+    // The stop the position will have, against where it would be liquidated.
+    let (est_avg, est_level) =
+        own_add_stop(short, held, pos.entry_price, mark, qty, mark, rule.keep);
+    let closing = if short { Side::Buy } else { Side::Sell };
+    let current = ex
+        .trigger_orders(symbol)
+        .await?
+        .into_iter()
+        .filter(|o| o.kind == Some(TriggerKind::Stop) && o.side == closing)
+        .map(|o| o.trigger_price)
+        .reduce(|a, b| if short { a.min(b) } else { a.max(b) });
+    let stop_after = match current {
+        Some(c) if short => c.min(est_level),
+        Some(c) => c.max(est_level),
+        None => est_level,
+    };
+    if let Some(liq) = liquidation_price(est_avg, held + qty, equity, short) {
+        if (short && stop_after >= liq) || (!short && stop_after <= liq) {
+            info!(
+                "{symbol}: add {step}/{} skipped: stop {stop_after:.2} would lie beyond the \
+                 liquidation price {liq:.2}",
+                rule.parts - 1
+            );
+            if let Err(e) = use_step(&mut legs) {
+                warn!("{symbol}: scaling state not saved: {e}");
+            }
+            return Ok(());
+        }
+    }
+
+    // Record first, so the bigger position is still the bot's own when the
+    // order has gone out. Then the step, so a crash does not repeat it.
+    if let Err(e) = owned.mark(symbol, short, recorded + qty) {
+        ownership_alert(
+            notifier,
+            &OWNED_UNSAVED_ALERTED,
+            &format!("\u{1f6a8} Ownership record not saved ({e}). No add to {symbol}."),
+        )
+        .await;
+        return Ok(());
+    }
+    if let Err(e) = use_step(&mut legs) {
+        warn!("{symbol}: scaling state not saved, no add: {e}");
+        if let Err(r) = owned.mark(symbol, short, recorded) {
+            warn!("{symbol}: ownership record not put back: {r}");
+        }
+        return Ok(());
+    }
+
+    let side = if short { Side::Sell } else { Side::Buy };
+    let fill = match ex.market_order(symbol, side, qty, false).await {
+        Ok(f) => f,
+        Err(e) => {
+            if let Err(r) = owned.mark(symbol, short, recorded) {
+                warn!("{symbol}: ownership record not put back: {r}");
+            }
+            warn!("{symbol}: add {step}/{} failed: {e}", rule.parts - 1);
+            notifier
+                .send(&format!(
+                    "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{} failed: `{e}`. Not retried.",
+                    rule.parts - 1
+                ))
+                .await;
+            return if is_rate_limited(&e) { Err(e) } else { Ok(()) };
+        }
+    };
+    let price = if fill.average_price > 0.0 {
+        fill.average_price
+    } else {
+        mark
+    };
+    let filled = if fill.filled_quantity > 0.0 {
+        fill.filled_quantity
+    } else {
+        qty
+    };
+    let (avg, level) = own_add_stop(short, held, pos.entry_price, mark, filled, price, rule.keep);
+    let total = held + filled;
+    let grown = FuturesPosition {
+        amount: if short { -total } else { total },
+        entry_price: avg,
+        mark_price: mark,
+        ..pos.clone()
+    };
+    let shown = round_away(filters, level, !short);
+    let msg = format!(
+        "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` @ `{price:.2}` \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
+        rule.parts - 1
+    );
+    info!("{msg}");
+    notifier.send(&msg).await;
+    if let Err(e) = move_stop(
+        ex,
+        filters,
+        &grown,
+        level,
+        0.0,
+        StopMove::Keep,
+        notifier,
+        &RETRY_DELAYS,
+    )
+    .await
+    {
+        if e.contains(NO_STOP) || is_rate_limited(&e) {
+            return Err(e);
+        }
+        warn!("{symbol}: stop after the add not moved: {e}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 enum Traded {
     Nothing,
@@ -786,6 +1167,7 @@ async fn manage_symbol<E: FuturesExchange>(
     symbol: &str,
     pos: Option<&FuturesPosition>,
     entries_allowed: bool,
+    adds_allowed: bool,
     notifier: &Notifier,
     params: &StrategyParams,
     owned: &mut Owned,
@@ -891,11 +1273,24 @@ async fn manage_symbol<E: FuturesExchange>(
             close_position(ex, pos, "signal exit", false, notifier).await?;
             return Ok(Traded::Closed);
         }
+        // Scale into the bot's own winner (PYRAMID_PARTS, off by default). The
+        // position already has its slot, so only the pause and the halt block it.
+        if let (true, Some(rule)) = (adds_allowed, OwnPyramid::from_env()) {
+            let locked = lock_done(&crate::risk::state_dir_from_env().join(LOCK_FILE), pos);
+            if !locked {
+                match own_pyramid_add(ex, &filters, pos, &rule, notifier, owned).await {
+                    Err(e) if e.contains(NO_STOP) || is_rate_limited(&e) => return Err(e),
+                    Err(e) => warn!("{symbol}: add not made: {e}"),
+                    Ok(()) => {}
+                }
+            }
+        }
         return Ok(Traded::Nothing);
     }
 
     target_gap_cleared(symbol);
     clear_locks(&crate::risk::state_dir_from_env().join(LOCK_FILE), symbol);
+    own_pyramid_forget(symbol);
     // Flat: what is still resting belongs to a position that is gone, but
     // only when it was the bot's own. With no record the orders on a flat
     // pair are the owner's and stay.
@@ -1002,6 +1397,9 @@ async fn manage_symbol<E: FuturesExchange>(
             }
         }
         return Err(e);
+    }
+    if OwnPyramid::from_env().is_some() {
+        own_pyramid_start(ex, symbol, short, snap.atr_14).await;
     }
     Ok(Traded::Opened)
 }
@@ -2863,6 +3261,12 @@ mod tests {
         closes_on_reduce: bool,
         /// Every cancel of a single order is refused.
         cancel_fails: bool,
+        /// A market order that opens or adds changes the position, as on the venue.
+        grows: bool,
+        /// Every market order that is not reduce-only fails with this error.
+        market_error: Option<String>,
+        /// When above zero, the price the next market orders fill at.
+        next_fill: Mutex<f64>,
     }
 
     impl Fake {
@@ -2871,6 +3275,17 @@ mod tests {
         }
         fn push(&self, entry: String) {
             self.log.lock().unwrap().push(entry);
+        }
+        fn fill_price_cell(&self) -> std::sync::MutexGuard<'_, f64> {
+            self.next_fill.lock().unwrap()
+        }
+        fn fills_at(&self) -> f64 {
+            let next = *self.next_fill.lock().unwrap();
+            if next > 0.0 {
+                next
+            } else {
+                self.fill_price
+            }
         }
     }
 
@@ -2937,11 +3352,39 @@ mod tests {
                 side.as_str(),
                 if reduce_only { " reduce" } else { "" }
             ));
+            if !reduce_only {
+                if let Some(e) = &self.market_error {
+                    return Err(e.clone());
+                }
+            }
+            let fill = self.fills_at();
+            if self.grows && !reduce_only {
+                let signed = if side == Side::Buy {
+                    quantity
+                } else {
+                    -quantity
+                };
+                let mut held = self.positions.lock().unwrap();
+                match held.iter_mut().find(|p| p.symbol == symbol) {
+                    Some(p) => {
+                        let old = p.amount.abs();
+                        p.entry_price = (old * p.entry_price + quantity * fill) / (old + quantity);
+                        p.amount += signed;
+                    }
+                    None => held.push(FuturesPosition {
+                        symbol: symbol.into(),
+                        amount: signed,
+                        entry_price: fill,
+                        mark_price: fill,
+                        liquidation_price: 0.0,
+                    }),
+                }
+            }
             Ok(OrderOutcome {
                 symbol: symbol.into(),
                 side,
                 filled_quantity: quantity,
-                average_price: self.fill_price,
+                average_price: self.fills_at(),
                 fills: Vec::new(),
             })
         }
@@ -7280,6 +7723,7 @@ mod tests {
             "ETHUSDC",
             None,
             true,
+            true,
             &quiet(),
             &quiet_params(),
             &mut owned,
@@ -7535,6 +7979,694 @@ mod tests {
         assert!(sent.contains("closed (signal exit)"), "{sent}");
         assert!(!sent.contains("lukket"), "{sent}");
         reset_status();
+    }
+
+    // ----- scaling into the bot's own winners (PYRAMID_PARTS) -----
+
+    /// Sets the scaling settings and a state directory; clears them on drop,
+    /// so a failed assertion cannot leak them into the next test.
+    struct OwnEnv(Vec<&'static str>);
+
+    impl OwnEnv {
+        fn new(dir: &std::path::Path, settings: &[(&'static str, &str)]) -> Self {
+            let mut keys = vec!["STATE_DIR", "PYRAMID_PARTS"];
+            std::env::set_var("STATE_DIR", dir);
+            std::env::set_var("PYRAMID_PARTS", "3");
+            for (k, v) in settings {
+                std::env::set_var(k, v);
+                keys.push(k);
+            }
+            Self(keys)
+        }
+    }
+
+    impl Drop for OwnEnv {
+        fn drop(&mut self) {
+            for k in &self.0 {
+                std::env::remove_var(k);
+            }
+        }
+    }
+
+    /// Steadily falling candles: a short is not covered by them.
+    fn falling_candles() -> Vec<Candle> {
+        breakout_candles()
+            .into_iter()
+            .map(|c| Candle {
+                open: 3_000.0 - c.open,
+                high: 3_000.0 - c.low,
+                low: 3_000.0 - c.high,
+                close: 3_000.0 - c.close,
+                ..c
+            })
+            .collect()
+    }
+
+    /// The bot's ETHUSDC position of 0.1 opened at 2000 with its stop 100
+    /// away and a target, the record, and a scaling line (ATR 100: a step is
+    /// 50) in `dir`. Market orders fill at `fill` and change the position.
+    fn own_setup(short: bool, fill: f64, dir: &std::path::Path) -> (Fake, Owned) {
+        let ex = Fake {
+            candles: Some(if short {
+                falling_candles()
+            } else {
+                breakout_candles()
+            }),
+            fill_price: fill,
+            grows: true,
+            ..Default::default()
+        };
+        let sign = if short { -1.0 } else { 1.0 };
+        let (close, stop, target) = if short {
+            (Side::Buy, 2_100.0, 1_800.0)
+        } else {
+            (Side::Sell, 1_900.0, 2_200.0)
+        };
+        ex.positions
+            .lock()
+            .unwrap()
+            .push(foreign_position("ETHUSDC", sign * 0.1, 2_000.0));
+        ex.triggers.lock().unwrap().extend([
+            order(7, Some(TriggerKind::Stop), close, stop),
+            order(8, Some(TriggerKind::TakeProfit), close, target),
+        ]);
+        let mut owned = Owned::load(dir.join(OWNED_FILE));
+        owned.mark("ETHUSDC", short, 0.1).unwrap();
+        own_pyramid_save(
+            &dir.join(OWN_PYRAMID_FILE),
+            &[OwnLeg {
+                symbol: "ETHUSDC".into(),
+                short,
+                first_price: 2_000.0,
+                atr: 100.0,
+                first_qty: 0.1,
+                adds: 0,
+            }],
+        )
+        .unwrap();
+        (ex, owned)
+    }
+
+    /// One management pass over the position with the mark at `mark`.
+    async fn own_pass(
+        ex: &Fake,
+        owned: &mut Owned,
+        notifier: &Notifier,
+        mark: f64,
+        adds_allowed: bool,
+    ) -> Result<Traded, String> {
+        let pos = {
+            let mut held = ex.positions.lock().unwrap();
+            held[0].mark_price = mark;
+            held[0].clone()
+        };
+        manage_symbol(
+            ex,
+            &breakout_config(),
+            20,
+            "ETHUSDC",
+            Some(&pos),
+            true,
+            adds_allowed,
+            notifier,
+            &quiet_params(),
+            owned,
+        )
+        .await
+    }
+
+    /// One whole trading cycle on ETHUSDC with `slots` open positions allowed.
+    async fn own_cycle(ex: &Fake, owned: &mut Owned, halted: bool, slots: usize) {
+        let mut config = breakout_config();
+        config.max_open_positions = slots;
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+        risk.halted = halted;
+        run_cycle(
+            ex,
+            &config,
+            20,
+            &mut risk,
+            &quiet(),
+            &quiet_params(),
+            no_wallet(),
+            owned,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn markets(ex: &Fake) -> Vec<String> {
+        ex.log()
+            .into_iter()
+            .filter(|c| c.starts_with("market"))
+            .collect()
+    }
+
+    fn stop_prices(ex: &Fake) -> Vec<f64> {
+        ex.triggers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| o.kind == Some(TriggerKind::Stop))
+            .map(|o| o.trigger_price)
+            .collect()
+    }
+
+    fn own_legs(dir: &std::path::Path) -> Vec<OwnLeg> {
+        own_pyramid_load(&dir.join(OWN_PYRAMID_FILE))
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_entry_writes_the_scaling_line_only_when_parts_are_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-entry");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let cycle = |ex: Fake| async move {
+            let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+            let mut owned = Owned::default();
+            run_cycle(
+                &ex,
+                &breakout_config(),
+                20,
+                &mut risk,
+                &quiet(),
+                &quiet_params(),
+                no_wallet(),
+                &mut owned,
+            )
+            .await
+            .unwrap();
+            ex
+        };
+        let ex = cycle(Fake {
+            grows: true,
+            ..entry_fake()
+        })
+        .await;
+        let bought = markets(&ex);
+        assert_eq!(bought.len(), 1, "{:?}", ex.log());
+        let qty: f64 = bought[0].split(' ').nth(2).unwrap().parse().unwrap();
+        let candles = breakout_candles();
+        let atr = strategy::compute_indicators(&candles, &candles, candles.last().unwrap().close)
+            .unwrap()
+            .atr_14;
+        let legs = own_legs(&dir);
+        assert_eq!(
+            legs,
+            vec![OwnLeg {
+                symbol: "ETHUSDC".into(),
+                short: false,
+                first_price: 1_500.0,
+                atr,
+                first_qty: qty,
+                adds: 0,
+            }]
+        );
+        // The line survives a restart: it is read back from the file.
+        assert_eq!(own_pyramid_load(&dir.join(OWN_PYRAMID_FILE)), legs);
+
+        // The position cannot be read back: no line, so no adds later.
+        let dir2 = state_dir("own-entry-blind");
+        std::env::set_var("STATE_DIR", &dir2);
+        cycle(entry_fake()).await;
+        assert!(!dir2.join(OWN_PYRAMID_FILE).exists());
+
+        // Off: no file and nothing else changes.
+        std::env::remove_var("PYRAMID_PARTS");
+        let dir3 = state_dir("own-entry-off");
+        std::env::set_var("STATE_DIR", &dir3);
+        let ex = cycle(Fake {
+            grows: true,
+            ..entry_fake()
+        })
+        .await;
+        assert_eq!(markets(&ex).len(), 1);
+        assert!(!dir3.join(OWN_PYRAMID_FILE).exists());
+    }
+
+    #[test]
+    fn the_scaling_settings_have_safe_defaults() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _vars = OwnEnv(vec![
+            "PYRAMID_PARTS",
+            "PYRAMID_STEP_ATR",
+            "PYRAMID_KEEP_PCT",
+            "PYRAMID_MAX_X",
+        ]);
+        for off in [None, Some("1"), Some("0"), Some("x"), Some("2.5")] {
+            match off {
+                Some(v) => std::env::set_var("PYRAMID_PARTS", v),
+                None => std::env::remove_var("PYRAMID_PARTS"),
+            }
+            assert_eq!(OwnPyramid::from_env(), None, "{off:?}");
+        }
+        std::env::set_var("PYRAMID_PARTS", "3");
+        let rule = OwnPyramid::from_env().unwrap();
+        assert_eq!(
+            (rule.parts, rule.step_atr, rule.keep, rule.max_x),
+            (3, 0.5, 0.5, 10.0)
+        );
+        std::env::set_var("PYRAMID_PARTS", "9");
+        std::env::set_var("PYRAMID_STEP_ATR", "0");
+        std::env::set_var("PYRAMID_KEEP_PCT", "120");
+        std::env::set_var("PYRAMID_MAX_X", "-1");
+        let rule = OwnPyramid::from_env().unwrap();
+        assert_eq!(
+            (rule.parts, rule.step_atr, rule.keep, rule.max_x),
+            (5, 0.5, 0.95, 10.0)
+        );
+        std::env::set_var("PYRAMID_KEEP_PCT", "-5");
+        assert_eq!(OwnPyramid::from_env().unwrap().keep, 0.0);
+    }
+
+    #[test]
+    fn scaling_lines_round_trip_and_bad_lines_are_ignored() {
+        let dir = state_dir("own-lines");
+        let file = dir.join(OWN_PYRAMID_FILE);
+        let legs = vec![
+            OwnLeg {
+                symbol: "ETHUSDC".into(),
+                short: true,
+                first_price: 2_000.5,
+                atr: 61.25,
+                first_qty: 0.1 + 0.2,
+                adds: 1,
+            },
+            OwnLeg {
+                symbol: "BTCUSDC".into(),
+                short: false,
+                first_price: 45_210.0,
+                atr: 1_100.0,
+                first_qty: 0.003,
+                adds: 0,
+            },
+        ];
+        own_pyramid_save(&file, &legs).unwrap();
+        assert_eq!(own_pyramid_load(&file), legs);
+        assert!(!dir.join("own-pyramid.tmp").exists());
+        std::fs::write(
+            &file,
+            "ETHUSDC LONG 1 2 3 0\nnonsense\nBTCUSDC SIDEWAYS 1 2 3 0\nSOLUSDC LONG 1 2 3\n\
+             XRPUSDC LONG 0 2 3 0\nDOGEUSDC LONG 1 NaN 3 0\nADAUSDC LONG 1 2 3 -1\n\n",
+        )
+        .unwrap();
+        let odd = own_pyramid_load(&file);
+        assert_eq!(odd.len(), 1);
+        assert_eq!(odd[0].symbol, "ETHUSDC");
+        assert!(own_pyramid_load(&dir.join("missing")).is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_short_adds_one_part_at_each_level_and_never_a_third() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-short");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        let n = quiet();
+        // Before the first level (1950): nothing.
+        own_pass(&ex, &mut owned, &n, 2_000.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_960.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        // At the level: one add, equal notional (0.1 x 2000 / 1950, rounded down).
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex), vec!["market SELL 0.102"], "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        // The same mark again: the step is used.
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_930.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        // The next level (2000 - 2 x 50): the second add.
+        *ex.fill_price_cell() = 1_900.0;
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 2);
+        // Three parts in all: no third add however far it runs.
+        own_pass(&ex, &mut owned, &n, 1_700.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_500.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+        let sent = n.sent();
+        assert_eq!(sent.len(), 2, "one message per add: {sent:?}");
+        assert!(
+            sent[0].contains("*ETHUSDC* SHORT add 1/2: `0.102` @ `1950.00`"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_long_adds_one_part_at_each_level_and_never_a_third() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-long");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(false, 2_050.0, &dir);
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 2_000.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 2_040.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        own_pass(&ex, &mut owned, &n, 2_050.0, true).await.unwrap();
+        assert_eq!(markets(&ex), vec!["market BUY 0.097"], "{:?}", ex.log());
+        own_pass(&ex, &mut owned, &n, 2_090.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        *ex.fill_price_cell() = 2_100.0;
+        own_pass(&ex, &mut owned, &n, 2_100.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+        own_pass(&ex, &mut owned, &n, 2_500.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 3_000.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn one_add_a_cycle_even_when_the_mark_is_past_two_levels() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-per-cycle");
+        let _vars = OwnEnv::new(&dir, &[("PYRAMID_PARTS", "4")]);
+        let (ex, mut owned) = own_setup(true, 1_890.0, &dir);
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_890.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        // The next cycle takes the second level it is already past.
+        own_pass(&ex, &mut owned, &n, 1_890.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+        // The third level is 1850: not yet.
+        own_pass(&ex, &mut owned, &n, 1_890.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_add_is_capped_by_max_x_and_skipped_when_nothing_fits() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-max-x");
+        // Equity 100: the 0.1 held is 195 at the mark; 3x allows 105 more.
+        let _vars = OwnEnv::new(&dir, &[("PYRAMID_MAX_X", "3")]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        assert_eq!(markets(&ex), vec!["market SELL 0.053"], "{:?}", ex.log());
+
+        // 2.1x leaves 15: under the 20 minimum. The step is used, no order,
+        // and the next cycle does not try again.
+        std::env::set_var("PYRAMID_MAX_X", "2.1");
+        let dir = state_dir("own-max-x-small");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        std::env::remove_var("PYRAMID_MAX_X");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_record_is_raised_before_the_order_and_put_back_when_it_fails() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-record");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.probe = Some(dir.join(OWNED_FILE));
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        let log = ex.log();
+        let seen = log.iter().position(|c| c.starts_with("record")).unwrap();
+        assert_eq!(
+            log[seen],
+            format!("record Some(\"ETHUSDC SHORT {}\\n\")", 0.1_f64 + 0.102),
+            "{log:?}"
+        );
+        assert!(log[seen + 1].starts_with("market SELL 0.102"), "{log:?}");
+        // The record stays raised: the position is bigger now.
+        assert!(owned.is_owned(&ex.positions.lock().unwrap()[0]));
+
+        // A failing order: the record goes back, the step stays used, the
+        // owner hears of it once, and nothing is retried.
+        let dir = state_dir("own-record-fail");
+        std::env::set_var("STATE_DIR", &dir);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.market_error = Some("Binance API error -2019: Margin is insufficient".into());
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1)));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(OWNED_FILE)).unwrap(),
+            "ETHUSDC SHORT 0.1\n"
+        );
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        let sent = n.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("failed"), "{sent:?}");
+        assert_eq!(ex.positions.lock().unwrap()[0].amount, -0.1);
+
+        // A rate limit is still the cycle's to back off from.
+        let dir = state_dir("own-record-limit");
+        std::env::set_var("STATE_DIR", &dir);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.market_error = Some("Binance API error -1003: Too many requests".into());
+        let result = own_pass(&ex, &mut owned, &quiet(), 1_950.0, true).await;
+        assert!(result.is_err_and(|e| is_rate_limited(&e)));
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_stop_after_an_add_keeps_half_of_the_gain_and_only_tightens() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Short: 0.1 from 2000, mark 1950, add 0.102 at 1950. Gain before the
+        // add 5; average 398.9 / 0.202 = 1974.75; half of 5 over 0.202 is
+        // 12.38 below it: 1962.37 (the tick below 1962.376).
+        let dir = state_dir("own-stop-short");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        let stops = stop_prices(&ex);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((stops[0] - 1_962.37).abs() < 1e-6, "{stops:?}");
+        // The worked rule itself.
+        let (avg, level) = own_add_stop(true, 0.1, 2_000.0, 1_950.0, 0.102, 1_950.0, 0.5);
+        assert!((avg - 1_974.752).abs() < 1e-3 && (level - 1_962.376).abs() < 1e-3);
+
+        // Long: 0.1 from 2000, mark 2050, add 0.097 at 2050: average
+        // 398.85 / 0.197 = 2024.62, half of 5 over 0.197 is 12.69 above it (2037.31).
+        let dir = state_dir("own-stop-long");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(false, 2_050.0, &dir);
+        own_pass(&ex, &mut owned, &quiet(), 2_050.0, true)
+            .await
+            .unwrap();
+        let stops = stop_prices(&ex);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((stops[0] - 2_037.31).abs() < 1e-6, "{stops:?}");
+
+        // A stop already tighter than the rule is left alone.
+        let dir = state_dir("own-stop-tight");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.triggers.lock().unwrap()[0].trigger_price = 1_955.0;
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        assert_eq!(markets(&ex).len(), 1);
+        assert_eq!(stop_prices(&ex), vec![1_955.0]);
+        assert!(!ex.log().iter().any(|c| c.starts_with("cancel")));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_add_is_refused_when_the_stop_would_lie_beyond_liquidation() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep 0: the stop goes to the new average. With 1.5 of equity the
+        // liquidation of 0.202 sits under that average, so no add.
+        let dir = state_dir("own-liq");
+        let _vars = OwnEnv::new(
+            &dir,
+            &[("PYRAMID_KEEP_PCT", "0"), ("PYRAMID_MAX_X", "1000")],
+        );
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        *ex.account_after.lock().unwrap() = Some(FuturesAccount {
+            equity: 1.5,
+            available: 1.5,
+        });
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 1, "the step is used");
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1)));
+        // The same position with the equity to carry it takes the add.
+        let dir = state_dir("own-liq-ok");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_add_without_a_line_after_the_lock_or_on_the_wrong_side() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-gates");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let n = quiet();
+        // No line: a position from before the feature is left as it is.
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        std::fs::remove_file(dir.join(OWN_PYRAMID_FILE)).unwrap();
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        assert!(!dir.join(OWN_PYRAMID_FILE).exists());
+        // A line for the other side is not this position's.
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        let mut legs = own_legs(&dir);
+        legs[0].short = false;
+        own_pyramid_save(&dir.join(OWN_PYRAMID_FILE), &legs).unwrap();
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        // The lock sold part of it: no more adds.
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        let pos = ex.positions.lock().unwrap()[0].clone();
+        mark_locked(&dir.join(LOCK_FILE), &pos);
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        // Control: without the lock line the same pass adds.
+        clear_locks(&dir.join(LOCK_FILE), "ETHUSDC");
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_add_while_paused_or_halted_but_a_full_book_does_not_block_one() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-paused");
+        let _vars = OwnEnv::new(&dir, &[]);
+        // Paused: managed, never added to.
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.positions.lock().unwrap()[0].mark_price = 1_950.0;
+        std::env::set_var("PAUSE_ENTRIES", "true");
+        own_cycle(&ex, &mut owned, false, 4).await;
+        std::env::remove_var("PAUSE_ENTRIES");
+        assert!(markets(&ex).is_empty(), "paused: {:?}", ex.log());
+        // Halted by the daily drawdown: the same.
+        own_cycle(&ex, &mut owned, true, 4).await;
+        assert!(markets(&ex).is_empty(), "halted: {:?}", ex.log());
+        // One slot, and it is taken by this very position: the add goes ahead.
+        own_cycle(&ex, &mut owned, false, 1).await;
+        assert_eq!(markets(&ex).len(), 1, "full book: {:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_state_survives_a_restart_and_goes_with_the_position() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-restart");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let n = quiet();
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1);
+        // A new process: record and line are read back from their files.
+        let mut owned = Owned::load(dir.join(OWNED_FILE));
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        *ex.fill_price_cell() = 1_900.0;
+        own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 2, "{:?}", ex.log());
+
+        // Flat: the line goes with the pair, with or without a record.
+        let dir = state_dir("own-flat");
+        std::env::set_var("STATE_DIR", &dir);
+        let (_, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_cycle(&Fake::default(), &mut owned, false, 4).await;
+        assert!(own_legs(&dir).is_empty());
+        assert!(!owned.has("ETHUSDC"));
+        let (_, mut owned) = own_setup(true, 1_950.0, &dir);
+        owned.clear("ETHUSDC").unwrap();
+        own_cycle(&Fake::default(), &mut owned, false, 4).await;
+        assert!(own_legs(&dir).is_empty(), "no record, still dropped");
+
+        // Handed over: bigger than the record, then a record on the other side.
+        for (name, amount) in [("own-bigger", -0.15), ("own-stale", 0.1)] {
+            let dir = state_dir(name);
+            std::env::set_var("STATE_DIR", &dir);
+            let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+            ex.positions.lock().unwrap()[0].amount = amount;
+            ex.positions.lock().unwrap()[0].mark_price = 1_900.0;
+            own_cycle(&ex, &mut owned, false, 4).await;
+            assert!(own_legs(&dir).is_empty(), "{name}: line kept");
+            assert!(!owned.has("ETHUSDC"), "{name}");
+            assert!(markets(&ex).is_empty(), "{name}: {:?}", ex.log());
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_owners_positions_get_no_add_and_the_watch_pyramid_still_skips_the_bots() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-owner");
+        let _vars = OwnEnv::new(
+            &dir,
+            &[("WATCH_PYRAMID_STEP_PCT", "5"), ("WATCH_PYRAMID_MAX", "3")],
+        );
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        // The owner's short on another pair, well past a level; even a
+        // scaling line for it is no licence (it has no record).
+        ex.positions.lock().unwrap()[0].mark_price = 1_950.0;
+        ex.positions
+            .lock()
+            .unwrap()
+            .push(foreign_position("BTCUSDC", -0.1, 2_000.0));
+        let mut legs = own_legs(&dir);
+        legs.push(OwnLeg {
+            symbol: "BTCUSDC".into(),
+            first_price: 2_000.0,
+            ..legs[0].clone()
+        });
+        own_pyramid_save(&dir.join(OWN_PYRAMID_FILE), &legs).unwrap();
+        *ex.account_after.lock().unwrap() = Some(FuturesAccount {
+            equity: 120.0,
+            available: 100.0,
+        });
+        let mut config = breakout_config();
+        pairs(&mut config, &["ETHUSDC", "BTCUSDC"]);
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+        run_cycle(
+            &ex,
+            &config,
+            20,
+            &mut risk,
+            &quiet(),
+            &quiet_params(),
+            no_wallet(),
+            &mut owned,
+        )
+        .await
+        .unwrap();
+        // One order: the bot's own add on ETH. The watch pyramid left that
+        // pair alone, and neither touched the owner's BTC short.
+        assert_eq!(markets(&ex), vec!["market SELL 0.102"], "{:?}", ex.log());
+        let btc: Vec<f64> = ex
+            .positions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.symbol == "BTCUSDC")
+            .map(|p| p.amount)
+            .collect();
+        assert_eq!(btc, vec![-0.1]);
+        assert!(!owned.has("BTCUSDC"));
     }
 
     /// The bot's own ETHUSDC position, as `Owned` after it opened one.
