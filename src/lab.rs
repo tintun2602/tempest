@@ -566,14 +566,48 @@ fn simulate(
                 ratchet_ladder(pos);
                 if let Some(info) = add_to_winner(pos, bar, costs, params) {
                     log_add(kinds[k].name(), pos, info);
-                    // Research, pessimistic bound: `LAB_PYRAMID_SAMEBAR=1` lets the
-                    // add's new stop act inside the bar that made the add, as if
-                    // the bar's extreme came after the add.
-                    if pyramid_samebar() {
+                    // Research: `LAB_PYRAMID_SAMEBAR` lets the add's new stop act
+                    // inside the bar that made the add (the live bot watches the
+                    // mark every few minutes).
+                    let sb = pyramid_samebar();
+                    if sb > 0 {
                         let stop = effective_stop(pos, params);
-                        let hit = if pos.short { bar.high >= stop } else { bar.low <= stop };
-                        if hit {
-                            let fill = if pos.short { costs.buy_fill(stop) } else { costs.sell_fill(stop) };
+                        // 1: the bar's extreme counts (upper bound on how often it
+                        // hits); 2: only a close beyond the stop counts (the stop
+                        // certainly hit; lower bound); 3: replay the bar's hourly
+                        // candles after the one that made the add.
+                        let mut fill_at = None;
+                        if sb == 3 {
+                            let hours: Vec<&Candle> = feed
+                                .hour
+                                .iter()
+                                .filter(|h| h.open_time >= bar.open_time && h.close_time <= bar.close_time)
+                                .collect();
+                            let first = hours.iter().position(|h| {
+                                if pos.short { h.low <= info.level } else { h.high >= info.level }
+                            });
+                            if let Some(i0) = first {
+                                for (i, h) in hours.iter().enumerate().skip(i0) {
+                                    let beyond = |x: f64| if pos.short { x >= stop } else { x <= stop };
+                                    let hit = if i == i0 { beyond(h.close) } else if pos.short { h.high >= stop } else { h.low <= stop };
+                                    if hit {
+                                        fill_at = Some(if pos.short { stop.max(if i == i0 { 0.0 } else { h.open }) } else { stop.min(if i == i0 { f64::MAX } else { h.open }) });
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            let probe = match (sb, pos.short) {
+                                (2, _) => bar.close,
+                                (_, false) => bar.low,
+                                (_, true) => bar.high,
+                            };
+                            if if pos.short { probe >= stop } else { probe <= stop } {
+                                fill_at = Some(stop);
+                            }
+                        }
+                        if let Some(px) = fill_at {
+                            let fill = if pos.short { costs.buy_fill(px) } else { costs.sell_fill(px) };
                             let mut t = close(kinds[k], pos, fill, false, bar, split_time, costs);
                             t.reason = "stop";
                             trades.push(t);
@@ -856,8 +890,13 @@ fn pyramid_keep() -> f64 {
         .unwrap_or(0.5)
 }
 
-fn pyramid_samebar() -> bool {
-    std::env::var("LAB_PYRAMID_SAMEBAR").is_ok_and(|v| v.trim() == "1")
+fn pyramid_samebar() -> u8 {
+    match std::env::var("LAB_PYRAMID_SAMEBAR").unwrap_or_default().trim() {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        _ => 0,
+    }
 }
 
 fn pyramid_stop_rule() -> u8 {
