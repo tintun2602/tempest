@@ -833,6 +833,15 @@ fn pyramid_liq() -> Option<(f64, f64)> {
     Some((f.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
+/// Research: share of the pre-add gain S1 keeps (`LAB_PYRAMID_KEEP`, default 0.5).
+fn pyramid_keep() -> f64 {
+    std::env::var("LAB_PYRAMID_KEEP")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+}
+
 fn pyramid_stop_rule() -> u8 {
     match std::env::var("LAB_PYRAMID_STOP").unwrap_or_default().trim() {
         "S1" => 1,
@@ -879,7 +888,7 @@ fn add_to_winner(
         1 => {
             let gain = qty_before
                 * if pos.short { entry_before - level } else { level - entry_before };
-            let locked = 0.5 * gain.max(0.0) / qty;
+            let locked = pyramid_keep() * gain.max(0.0) / qty;
             let wanted = if pos.short {
                 pos.entry_price - locked
             } else {
