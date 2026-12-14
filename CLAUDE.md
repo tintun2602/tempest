@@ -80,11 +80,15 @@ would lie behind liquidation. Unset or 1 turns it off. Separate from the watch p
 10 % now) and the first position about 3x the account (margin about 5 USDC at 54). The owner asked for a far bigger
 first margin («hvorfor er margin bare 5? Kunne vært 30 dollar eller mer også»); the lab said no at every stop width
 (see «What the lab showed»), so it was not set, and he was told he can still have it with one word. An entry is sized
-and stopped from the live price (the newest 1-minute candle) with the planned stop distance, skipped when that price
+and stopped from the live price (the newest 1-minute candle, opened within the last 3 minutes) with the planned stop
+distance, skipped when that price
 is a full stop distance or more from the signal candle's close, and made only within 30 minutes of that candle's close
 and once per candle and pair (`/var/lib/tempest/entry-candles.txt`; holding the bot's own position while a candle is
-the last closed one uses it up). That is how the lab enters: no second entry on the same candle after a stop-out, no
-late entry when the 1h gate or a slot opens, none on a stale candle after a restart. Startup no longer sets leverage
+the last closed one uses it up; so does an entry order that is refused or undone). That is how the lab enters: no
+second entry on the same candle after a stop-out, no entry hours late when the 1h gate opens, none on a stale candle
+after a restart. Still different from the lab: a slot, pause or halt that clears within the 30 minutes lets the entry
+through, the fill is at the price up to 30 minutes after the close, and a stop-out in the minutes between a candle's
+close and the next poll leaves that candle open for an entry. Startup no longer sets leverage
 on any pair (only the bot's own entry does); a stop still pending after an add is retried every cycle whatever is
 paused, halted or locked; the emergency stop for a bot position found without one is `STOP_ATR` x ATR from the mark
 and never more than 80 % of the way to liquidation.
