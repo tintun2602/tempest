@@ -1,0 +1,115 @@
+{
+ "note": "No configuration met the DEV finalist bar (mean net>0 at 2 bps maker, daily t>=3, 5/7 pairs, all years, neighbours). These 8 are the best DEV mean per family (plus best both-sides wick), listed as near-misses only so that the TEST period can be reported once for them. Parameters frozen.",
+ "dev_criteria_passed": 0,
+ "finalists": [
+  {
+   "family": "F1_wick",
+   "cfg": {
+    "a": 1.5,
+    "b": 0.5,
+    "c": 3,
+    "N": 6,
+    "mode": "with"
+   },
+   "dev_mean": -8.82467138671637,
+   "dev_t": -27.26563197208441,
+   "qualified": false
+  },
+  {
+   "family": "F2_bands",
+   "cfg": {
+    "W": 144,
+    "mtype": "ema",
+    "k": 1.5,
+    "s": 2,
+    "N": 12,
+    "quiet": 1
+   },
+   "dev_mean": -12.9500763436592,
+   "dev_t": -23.22911841806962,
+   "qualified": false
+  },
+  {
+   "family": "F3_flush",
+   "cfg": {
+    "m": 2,
+    "q": 2,
+    "d": 1,
+    "K": 3,
+    "b": 1,
+    "c": 3,
+    "N": 12
+   },
+   "dev_mean": -13.893407731070733,
+   "dev_t": -8.67306750381994,
+   "qualified": false
+  },
+  {
+   "family": "F4_passive",
+   "cfg": {
+    "sp": [
+     "brk",
+     48
+    ],
+    "p": 0.5,
+    "K": 1,
+    "b": 1.5,
+    "N": 12
+   },
+   "dev_mean": -10.211257718227603,
+   "dev_t": -22.586335100458637,
+   "qualified": false
+  },
+  {
+   "family": "F5_grid",
+   "cfg": {
+    "a": 1,
+    "e": 0.5,
+    "c": 4,
+    "N": 36
+   },
+   "dev_mean": -8.343869294926574,
+   "dev_t": -51.88354236708951,
+   "qualified": false
+  },
+  {
+   "family": "F6a_imbalance",
+   "cfg": {
+    "x": 0.5,
+    "d": 1,
+    "K": 3,
+    "b": 1,
+    "N": 12
+   },
+   "dev_mean": -8.875181245535398,
+   "dev_t": -15.204023212095576,
+   "qualified": false
+  },
+  {
+   "family": "F6b_lead",
+   "cfg": {
+    "x": 2.5,
+    "d": 0.25,
+    "K": 3,
+    "b": 1,
+    "N": 12
+   },
+   "dev_mean": -11.697660321795924,
+   "dev_t": -6.927895263304418,
+   "qualified": false
+  },
+  {
+   "family": "F1_wick",
+   "cfg": {
+    "a": 1.5,
+    "b": 0.5,
+    "c": 2,
+    "N": 6,
+    "mode": "both"
+   },
+   "dev_mean": -9.291392726759176,
+   "dev_t": -51.66364319235241,
+   "qualified": false
+  }
+ ]
+}
