@@ -66,6 +66,16 @@ opened on the same pair and side within one poll after the bot's position closed
 bot's. First deployed on a flat account, so nothing needed migrating; a position without a record is
 always treated as the owner's.
 `WATCH_ONLY=false` and `PAUSE_ENTRIES=false` (owner, 2026-12-10, «test og trade i vei»: the bot trades its own signals again; his manual trades had taken futures from ~950 to 66). Watch mode, `WATCH_ONLY=true` (owner, 2026-12-07 to 12-10): the bot only watches; on Telegram it sends the status of his own open positions (every `WATCH_STATUS_MIN`=60 minutes, on events: opened, closed, SL/TP changed, a 1 % move, on open/close, and a warning within 1 % of SL or 2 % of liquidation), signal alerts only with `WATCH_SIGNALS=true` (owner did not want them); its one write is his stop, tightening only: to the entry at `WATCH_BE_PCT`=3 % in his favour and from `WATCH_KEEP_FROM_PCT`=6 % keeping `WATCH_KEEP_PCT`=50 % of the gain (owner, 2026-12-07); and it scales into his winners: each further `WATCH_PYRAMID_STEP_PCT`=4 % his way it adds `WATCH_PYRAMID_SHARE`=0.75 (owner chose 75 %) of the most that keeps liquidation `WATCH_PYRAMID_LIQ_PCT`=5 % away, at most `WATCH_PYRAMID_MAX`=4 times (owner, 2026-12-07; 5 % and 3 before), adding only once the price has bounced `WATCH_PYRAMID_RETRACE_PCT`=1.5 % off the new extreme (owner, 2026-12-08), moving the stop so it keeps half of the gain made before the add (state in `pyramid-state.txt`); it opens no new trade, closes nothing, leaves his TP alone and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
+**Scaling into the bot's own winners (owner, 2026-12-14: «10x kontoen … når botten først treffer vil jeg kapitalisere
+så mye som mulig»):** `PYRAMID_PARTS=3`, `PYRAMID_STEP_ATR=0.5`, `PYRAMID_KEEP_PCT=50`, `PYRAMID_MAX_X=10`. The entry is
+as before (about 3x the account at 30 % risk); each further half daily ATR (the ATR at entry) beyond the first fill the
+bot adds an equal notional part, three parts in all (about 9-10x, capped at 10x the equity per position, nothing caps
+the total across positions), and on every add the stop moves so that half of the gain made before the add is kept
+(tightening only, retried until placed). No add while paused or halted, after the lock has sold, without candles, or
+when the position is not exactly the one the state describes (`/var/lib/tempest/own-pyramid.txt`: first fill, ATR,
+adds done, held quantity and entry, pending stop); the ownership record follows the position after each fill, so the
+owner's own add still hands the position over. Ten times the account from the first order is not possible: the stop
+would lie behind liquidation. Unset or 1 turns it off. Separate from the watch pyramid for the owner's positions.
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
@@ -99,7 +109,7 @@ off.
 ## Code map
 
 - `src/futures.rs`: the live futures loop (positions and orders read from the
-  exchange each cycle; `Owned` = the positions the bot opened, `watch_services` =
+  exchange each cycle; `Owned` = the positions the bot opened, `own_pyramid_*` = scaling into them, `watch_services` =
   what the owner's manual positions get; stop, plus a 2R target unless the trailing stop is on,
   as Algo Orders; rate-limit back-off).
 - `src/exchange/binance_futures.rs`: Binance futures REST adapter.
@@ -148,6 +158,18 @@ included):**
   20 % risk goes from about 30 % to 50-70 %); every 1h variant lost. The
   channel length is a setting on the branch `more-trades` (`BREAKOUT_BARS`,
   not in master) if the owner still wants more.
+- Scaling into winners (2026-12-14, same lab, seven pairs, R in units of
+  the entry risk): three equal parts, an add each 0.5 ATR, the stop keeping
+  half of the gain made before the add: +156 R against +92 without adds, PF
+  1.90 against 1.68, worst trade -1.1 R in both; 62 % of the trades get an
+  add and about three of four adds are stopped within one 4h bar, most with
+  a small gain. Steps of 1 and 1.5 ATR add nothing; adds with the stop left
+  alone or moved only to the first fill make more R but ruin the account
+  far more often; the share kept is flat from 25 to 50 % and worse at 67 %.
+  Toward 1000 at 30 % risk and three slots: 34-37 % within 12 months against
+  26-27 %, ruin about 57 % either way; in the 2023-26 months alone no gain.
+  The result leans on what happens inside the add's 4h bar (replayed hour by
+  hour it holds; if every add were stopped at once it would lose).
 - Lab use: USDC perpetuals start in 2024, so older windows need the USDT
   symbols; at `LEVERAGE` above about 5 the lab refuses most breakout entries
   (isolated liquidation inside the stop), so run it at 2 with
