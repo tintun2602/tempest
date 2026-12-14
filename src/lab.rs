@@ -172,6 +172,10 @@ struct LabTrade {
     /// bar, as a fraction of the entry (research output).
     exit_price: f64,
     peak_gain: f64,
+    /// Pyramid research: the first fill's price and the adds filled.
+    first_entry: f64,
+    adds: u32,
+    refused: u32,
     /// Net return on account equity, after fees, slippage and funding.
     ret: f64,
     out_of_sample: bool,
@@ -210,6 +214,8 @@ struct OpenTrade {
     first_entry: f64,
     full_notional: f64,
     adds: u32,
+    /// Adds the liquidation check refused (`LAB_PYRAMID_LIQ`); each uses up its step.
+    refused: u32,
 }
 
 pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
@@ -277,6 +283,12 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
                 continue;
             }
         };
+        let adds_csv = std::env::var("LAB_ADDS_CSV").ok().filter(|p| !p.trim().is_empty());
+        if adds_csv.is_some() {
+            if let Ok(mut g) = ADD_LOG.lock() {
+                *g = Some(Vec::new());
+            }
+        }
         let found = simulate(
             &feed,
             config.risk_per_trade,
@@ -285,6 +297,10 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
             venue,
             &StrategyKind::ALL,
         );
+        if let Some(path) = adds_csv {
+            let rows = ADD_LOG.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+            write_adds_csv(&path, symbol, &rows);
+        }
         info!("lab {symbol}: {} trades across strategies", found.len());
         if let Some(w) = csv.as_mut() {
             write_trades_csv(w, symbol, &found);
@@ -312,7 +328,7 @@ fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
             let mut w = std::io::BufWriter::new(f);
             let _ = writeln!(
                 w,
-                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop,exit_price,peak_gain"
+                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop,exit_price,peak_gain,first_entry,adds,refused"
             );
             Some(w)
         }
@@ -323,11 +339,33 @@ fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
     }
 }
 
+fn write_adds_csv(path: &str, symbol: &str, rows: &[(&'static str, u64, f64, AddInfo)]) {
+    use std::io::Write;
+    let new = !std::path::Path::new(path).exists();
+    let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let mut w = std::io::BufWriter::new(f);
+    if new {
+        let _ = writeln!(
+            w,
+            "symbol,strategy,entry_time_ms,first_entry,add_index,add_time_ms,level,fill,entry_before,notional_before,notional_after,avg_after,stop_after"
+        );
+    }
+    for (strategy, entry_time, first_entry, a) in rows {
+        let _ = writeln!(
+            w,
+            "{symbol},{strategy},{entry_time},{first_entry},{},{},{},{},{},{:e},{:e},{},{}",
+            a.index, a.time, a.level, a.fill, a.entry_before, a.notional_before, a.notional_after, a.avg_after, a.stop_after
+        );
+    }
+}
+
 fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrade]) {
     for t in trades {
         let _ = writeln!(
             w,
-            "{symbol},{},{},{},{},{:e},{},{},{},{},{},{}",
+            "{symbol},{},{},{},{},{:e},{},{},{},{},{},{},{},{},{}",
             t.strategy.name(),
             if t.short { "short" } else { "long" },
             t.entry_time,
@@ -338,7 +376,10 @@ fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrad
             t.entry_price,
             t.initial_stop,
             t.exit_price,
-            t.peak_gain
+            t.peak_gain,
+            t.first_entry,
+            t.adds,
+            t.refused
         );
     }
     let _ = w.flush();
@@ -523,7 +564,9 @@ fn simulate(
                     };
                 }
                 ratchet_ladder(pos);
-                add_to_winner(pos, bar, costs);
+                if let Some(info) = add_to_winner(pos, bar, costs, params) {
+                    log_add(kinds[k].name(), pos, info);
+                }
             }
         }
 
@@ -726,6 +769,7 @@ fn open_position(
         first_entry: entry_price,
         full_notional: 0.0,
         adds: 0,
+        refused: 0,
     })
     .map(start_pyramid)
 }
@@ -749,15 +793,68 @@ fn start_pyramid(mut pos: OpenTrade) -> OpenTrade {
     pos
 }
 
+/// One add, for the research log (`LAB_ADDS_CSV`).
+#[derive(Debug, Clone, Copy)]
+struct AddInfo {
+    time: u64,
+    index: u32,
+    level: f64,
+    fill: f64,
+    entry_before: f64,
+    notional_before: f64,
+    notional_after: f64,
+    avg_after: f64,
+    stop_after: f64,
+}
+
+/// Rows of `LAB_ADDS_CSV`, collected only while the main simulation of a
+/// symbol runs (the buffer grid re-simulates and must not log).
+static ADD_LOG: std::sync::Mutex<Option<Vec<(&'static str, u64, f64, AddInfo)>>> =
+    std::sync::Mutex::new(None);
+
+fn log_add(strategy: &'static str, pos: &OpenTrade, info: AddInfo) {
+    if let Ok(mut g) = ADD_LOG.lock() {
+        if let Some(v) = g.as_mut() {
+            v.push((strategy, pos.entry_time, pos.first_entry, info));
+        }
+    }
+}
+
+/// Research: `LAB_PYRAMID_STOP` = `S1` (on each add the stop keeps half of the
+/// gain made before it, measured on the size held before, as the live rule for
+/// the owner's positions) or `S2` (the first add moves the stop to at least the
+/// first fill's price). Unset: the stop is left alone.
+/// Research: `LAB_PYRAMID_LIQ=f:div` refuses an add whose stop would lie beyond
+/// a lone cross-margin liquidation price, with the first fill sized for entry
+/// risk `f` and the equity divided by `div` (positions sharing it).
+fn pyramid_liq() -> Option<(f64, f64)> {
+    let v = std::env::var("LAB_PYRAMID_LIQ").ok()?;
+    let (f, d) = v.split_once(':')?;
+    Some((f.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
+fn pyramid_stop_rule() -> u8 {
+    match std::env::var("LAB_PYRAMID_STOP").unwrap_or_default().trim() {
+        "S1" => 1,
+        "S2" => 2,
+        _ => 0,
+    }
+}
+
 /// After the exit test on a bar: add the next part when the bar has reached
 /// `adds + 1` steps of ATR beyond the first fill. The average entry moves;
-/// the stop does not.
-fn add_to_winner(pos: &mut OpenTrade, bar: &Candle, costs: &CostModel) {
+/// the stop does not (unless `LAB_PYRAMID_STOP` says so).
+fn add_to_winner(
+    pos: &mut OpenTrade,
+    bar: &Candle,
+    costs: &CostModel,
+    params: &StrategyParams,
+) -> Option<AddInfo> {
     let (n, step) = pyramid();
-    if n <= 1 || pos.adds + 1 >= n || !pos.atr_at_entry.is_finite() || pos.atr_at_entry <= 0.0 {
-        return;
+    if n <= 1 || pos.adds + pos.refused + 1 >= n || !pos.atr_at_entry.is_finite() || pos.atr_at_entry <= 0.0 {
+        return None;
     }
-    let dist = f64::from(pos.adds + 1) * step * pos.atr_at_entry;
+    let dist = f64::from(pos.adds + pos.refused + 1) * step * pos.atr_at_entry;
     let (reached, level) = if pos.short {
         let l = pos.first_entry - dist;
         (bar.low <= l, l.min(bar.open))
@@ -766,14 +863,67 @@ fn add_to_winner(pos: &mut OpenTrade, bar: &Candle, costs: &CostModel) {
         (bar.high >= l, l.max(bar.open))
     };
     if !reached {
-        return;
+        return None;
     }
     let price = if pos.short { costs.sell_fill(level) } else { costs.buy_fill(level) };
+    let backup = *pos;
     let part = pos.full_notional / f64::from(n);
-    let qty = pos.notional / pos.entry_price + part / price;
+    let notional_before = pos.notional;
+    let entry_before = pos.entry_price;
+    let qty_before = pos.notional / pos.entry_price;
+    let qty = qty_before + part / price;
     pos.notional += part;
     pos.entry_price = pos.notional / qty;
     pos.adds += 1;
+    match pyramid_stop_rule() {
+        1 => {
+            let gain = qty_before
+                * if pos.short { entry_before - level } else { level - entry_before };
+            let locked = 0.5 * gain.max(0.0) / qty;
+            let wanted = if pos.short {
+                pos.entry_price - locked
+            } else {
+                pos.entry_price + locked
+            };
+            let ok = if pos.short { wanted > level } else { wanted < level };
+            let target = if ok { wanted } else { pos.entry_price };
+            pos.stop = if pos.short { pos.stop.min(target) } else { pos.stop.max(target) };
+        }
+        2 if pos.adds == 1 => {
+            pos.stop = if pos.short {
+                pos.stop.min(pos.first_entry)
+            } else {
+                pos.stop.max(pos.first_entry)
+            };
+        }
+        _ => {}
+    }
+    if let Some((f, div)) = pyramid_liq() {
+        let scale = 100.0 * f * f64::from(n);
+        let dir = if pos.short { -1.0 } else { 1.0 };
+        let equity = (1.0 + dir * notional_before * scale * (level / entry_before - 1.0)) / div;
+        let qty_live = pos.notional * scale / pos.entry_price;
+        let cushion = (equity - 0.005 * qty_live * level) / qty_live;
+        let liq = if pos.short { level + cushion } else { level - cushion };
+        let stop = effective_stop(pos, params);
+        let beyond = if pos.short { stop >= liq } else { stop <= liq };
+        if cushion <= 0.0 || beyond {
+            *pos = backup;
+            pos.refused += 1;
+            return None;
+        }
+    }
+    Some(AddInfo {
+        time: bar.close_time,
+        index: pos.adds,
+        level,
+        fill: price,
+        entry_before,
+        notional_before,
+        notional_after: pos.notional,
+        avg_after: pos.entry_price,
+        stop_after: effective_stop(pos, params),
+    })
 }
 
 /// Whether a resting stop or target fills inside `bar`, and at what price.
@@ -1062,6 +1212,9 @@ fn close(
         } else {
             (pos.extreme - pos.entry_price) / pos.entry_price
         },
+        first_entry: pos.first_entry,
+        adds: pos.adds,
+        refused: pos.refused,
         ret: gross - fees - pos.funding + pos.realized,
         out_of_sample: pos.entry_time >= split_time,
         reason: "",
@@ -1487,6 +1640,9 @@ mod tests {
             initial_stop: 0.0,
             exit_price: 0.0,
             peak_gain: 0.0,
+            first_entry: 0.0,
+            adds: 0,
+            refused: 0,
             ret,
             out_of_sample: oos,
             reason: "",
@@ -1801,6 +1957,7 @@ mod tests {
             first_entry: 100.0,
             full_notional: 0.0,
             adds: 0,
+            refused: 0,
         }
     }
 
