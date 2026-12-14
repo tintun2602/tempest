@@ -285,8 +285,9 @@ close of the last closed signal candle:
 - the stop distance is the one the strategy planned (`STOP_ATR` x ATR, or the
   swing for `trend_pullback`), laid out from the close of the newest 1-minute
   candle, and the size is calculated at that price;
-- no 1-minute price (failed call, no candle, a value that is not a positive
-  number) means no entry this cycle; the next cycle tries again;
+- no live 1-minute price (failed call, no candle, a value that is not a
+  positive number, or a newest 1-minute candle that opened more than 3
+  minutes ago) means no entry this cycle; the next cycle tries again;
 - when the live price is a full stop distance or more away from the signal
   candle's close, in either direction, the signal is dropped («signal no
   longer near its close») instead of entering with a stop that is already
@@ -315,6 +316,12 @@ so the 1h RSI gate cannot change inside it), so a restart or a slot that
 opens hours later does not enter on a stale signal. If the file cannot be
 written the entry is not made, the ownership record is taken back and one
 Telegram alert is sent. The owner's own positions never write it.
+
+Two consequences. A full slot, a pause or a halt that clears within the 30
+minutes still lets the entry through, late by at most 30 minutes; after that
+the signal is gone. And an entry order that the exchange refuses, or that is
+undone because no stop could be placed, still uses the candle up: it is not
+retried on the same candle, the next candle gets its own look.
 
 ## Day to day
 

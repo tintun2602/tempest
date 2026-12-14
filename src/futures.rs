@@ -8881,6 +8881,78 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
+    async fn the_entry_window_is_thirty_minutes() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let min = 60_000;
+        for (name, minutes_ago, enters) in [("fresh-29", 29, true), ("fresh-31", 31, false)] {
+            let dir = state_dir(name);
+            let _vars = OwnEnv::new(&dir, &[]);
+            let ex = entry_fake_closing_at(now_ms() - minutes_ago * min);
+            live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+            assert_eq!(markets(&ex).len(), usize::from(enters), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_used_candle_never_goes_back() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("fresh-monotone");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let file = dir.join(ENTRY_CANDLES_FILE);
+        std::fs::write(&file, "BTCUSDC 50\nETHUSDC 1000\n").unwrap();
+        for (close, want) in [(999, 1000), (1000, 1000), (1001, 1001)] {
+            entry_candle_use("ETHUSDC", close).unwrap();
+            let map = entry_candles_load(&file);
+            assert_eq!(map["ETHUSDC"], want, "{close}");
+            assert_eq!(map["BTCUSDC"], 50, "other pairs survive");
+        }
+        // A pair without a line gets one.
+        entry_candle_use("SOLUSDC", 7).unwrap();
+        assert_eq!(entry_candles_load(&file).len(), 3);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refused_or_undone_entry_still_uses_the_candle_up() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = now_ms() - 120_000;
+        for (name, refused) in [("fresh-refused", true), ("fresh-undone", false)] {
+            let dir = state_dir(name);
+            let _vars = OwnEnv::new(&dir, &[]);
+            let mut ex = entry_fake_closing_at(t);
+            if refused {
+                ex.market_error = Some("order rejected".into());
+            } else {
+                ex.stop_rejects = true;
+                ex.closes_on_reduce = true;
+            }
+            let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+            let mut owned = Owned::load(dir.join(OWNED_FILE));
+            let _ = run_cycle(
+                &ex,
+                &breakout_config(),
+                20,
+                &mut risk,
+                &quiet(),
+                &quiet_params(),
+                no_wallet(),
+                &mut owned,
+            )
+            .await;
+            let first: Vec<String> = markets(&ex);
+            assert!(!first.is_empty(), "{name}: tried once: {:?}", ex.log());
+            assert!(!owned.has("ETHUSDC"), "{name}: record cleared");
+            assert!(!Owned::load(dir.join(OWNED_FILE)).has("ETHUSDC"), "{name}");
+            assert_eq!(used_candle(&dir), Some(t), "{name}: candle used up");
+            // The next cycle on the same candle sends nothing.
+            let again = entry_fake_closing_at(t);
+            live_cycle(&again, &breakout_config(), &quiet_params()).await;
+            assert!(markets(&again).is_empty(), "{name}: {:?}", again.log());
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_candle_is_used_once_even_after_a_stop_out_and_a_restart() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = state_dir("fresh-once");
