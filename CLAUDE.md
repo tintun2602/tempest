@@ -39,7 +39,13 @@ In git, `deploy/hetzner/settings.env` (wins over bot.env; change by pushing):
 `TRADING_PAIRS` = BTC, ETH, BNB, XRP, SOL, DOGE, ADA (2026-12-13, after the owner's «jeg vil trade oftere … finn på
 bedre forslag og deploy»; BTC, ETH, BNB, XRP only from 2026-11-14 evening by the owner's choice; the lab's ten pairs
 before that), `MAX_OPEN_POSITIONS=3` (2026-12-13, same request; 2 from 2026-12-07, 3 from 2026-11-20),
-`TREND_INTERVAL=1d`, `SIGNAL_INTERVAL=4h` (owner, 2026-11-07). Each position
+`TREND_INTERVAL=1d`, `SIGNAL_INTERVAL=5m` with `POLL_INTERVAL_SECONDS=60` (owner, 2026-12-14 evening: «Let's trade in a
+5-minute window. Okay.», «Ja» when asked whether he meant the bot; 4h from 2026-11-07 and the only setting with an edge
+in the lab). On 5-minute candles the channel is 8 hours, the stop and trend filter are still daily, and a trade mostly
+ends on the 10-bar exit after an hour or two: about 280 trades a month, each losing 0.03 R on average after costs, the
+account gone within a month in about 93 of 100 simulated paths at 30 % risk (see «Fast candles» under «What the lab
+showed»). He was told once with those numbers; «4t» from him means `SIGNAL_INTERVAL=4h` and no `POLL_INTERVAL_SECONDS`
+line. Each position
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
 `BREAKEVEN_ROI_PCT=75`: at +75 % on margin (2.5 % at 30x) the stop moves to the entry
 (owner, 2026-12-10 with 30x; 125 at 50x from 2026-12-07; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
@@ -151,7 +157,8 @@ Out of sample, only `breakout` on 1d trend / 4h signal across ten coins held
 up (+0.24%/trade, PF 1.45), and only in trending or falling markets; it lost
 in 2023-24. Everything on 15m or faster lost to fees. The owner ran 5m
 signals for a while (fees took ~4% of the account per trade) and moved to
-1d/4h on 2026-11-07.
+1d/4h on 2026-11-07. He went back to 5m signals on 2026-12-14 by his own choice
+(«Fast candles» below).
 
 **Six years with the live rules (2026-12-10; lab trades 2020-12 to 2026-12 on
 USDT perps, R = result in units of the risk at the stop, costs and funding
@@ -226,10 +233,24 @@ included):**
   than no adds at the same cadence; with the add's stop held to the 4h
   close +123 R but 29/60 and 34/65, still no better than no adds (at 20 %
   risk 29/33 against 22/21 within 12 months, 46/43 against 46/30 within 24).
-  So the adds are off, and the next code change moves the stops once per
-  closed 4h candle. Own bootstrap reproduced the cells within 4 points. Not
+  So the adds are off; moving the stops once per closed 4h candle was the
+  next code change and waits while the owner runs 5m signals. Own bootstrap reproduced the cells within 4 points. Not
   modelled: the poll's mark instead of candle extremes, the 0.1 ATR trail
   step, fills at the poll's mark. Report: `cadence_report.md`.
+- Fast candles (2026-12-14 evening, same lab and six years, seven pairs, live
+  rules, stops per signal bar; R at the 1.5 x trend-ATR stop, costs 5 + 5 bps
+  a fill): no 5m or 15m row has an edge after costs, at full or at half
+  costs, in any of the three periods or on either side. 5m signals with the
+  daily trend and the 96-bar channel (live since 2026-12-14): 26 900 trades,
+  369 a month (280 taken with three slots), 29 % winners, -0.027 R a trade,
+  PF 0.60, about zero before costs, median hold 2 hours, 80-96 % of the exits
+  on the 10-bar signal exit. Toward ruin (below 12 from 54) at 30 % risk:
+  92-94 % of the paths within one month, 100 % within three; at 10 % risk
+  7-9 % and 94 %. A 288-bar (24 h) channel halves the trades (-0.025 R, PF
+  0.66; 46-49 % and 98 %); 15m signals are the least bad (-0.020 R, PF 0.80;
+  27-29 % and 87 %). A 4h or 1h trend with its tighter stop is worse (costs
+  0.07-0.14 R a trade against 0.025). Own check on the main windows gave the
+  same rows. Report: `fivemin_report.md`.
 - Lab use: USDC perpetuals start in 2024, so older windows need the USDT
   symbols; at `LEVERAGE` above about 5 the lab refuses most breakout entries
   (isolated liquidation inside the stop), so run it at 2 with
