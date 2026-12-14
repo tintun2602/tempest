@@ -52,6 +52,16 @@ const MONTE_CARLO_TRADES: usize = 100;
 /// Same windows the live loop requests.
 const TREND_WINDOW: usize = 250;
 pub(crate) const SIGNAL_WINDOW: usize = 100;
+
+/// Research: `LAB_SIGNAL_WINDOW` widens the signal-candle window (a channel
+/// longer than 96 bars needs it); default `SIGNAL_WINDOW`.
+pub(crate) fn signal_window() -> usize {
+    std::env::var("LAB_SIGNAL_WINDOW")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= SIGNAL_WINDOW)
+        .unwrap_or(SIGNAL_WINDOW)
+}
 /// Largest share of equity one entry may use, as in `risk.rs`. On futures
 /// this is per unit of leverage.
 const MAX_NOTIONAL_FRACTION: f64 = 0.95;
@@ -304,7 +314,11 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
             &costs,
             &params,
             venue,
-            &StrategyKind::ALL,
+            if std::env::var("LAB_ONLY_BREAKOUT").is_ok_and(|v| v.trim() == "1") {
+                &[StrategyKind::Breakout]
+            } else {
+                &StrategyKind::ALL
+            },
         );
         if let Some(path) = adds_csv {
             let rows = ADD_LOG.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
@@ -588,6 +602,7 @@ fn simulate(
     // open until its stop (or the end of the window) instead of closing it on
     // the strategy's own exit signal.
     let no_signal_exit = std::env::var("LAB_NO_SIGNAL_EXIT").is_ok_and(|v| v.trim() == "1");
+    let sig_window = signal_window();
     let path_iv = stop_interval();
     let ratchet_on_bar = ratchet_bar();
 
@@ -737,7 +752,7 @@ fn simulate(
         trend_view.extend_from_slice(&trend[closed_trend.saturating_sub(keep)..closed_trend]);
         trend_view.extend(forming);
 
-        let signal_view = &signal[(j + 1).saturating_sub(SIGNAL_WINDOW)..=j];
+        let signal_view = &signal[(j + 1).saturating_sub(sig_window)..=j];
         let Some(snap) = strategy::compute_indicators(&trend_view, signal_view, bar.close) else {
             continue;
         };
@@ -1649,6 +1664,10 @@ fn buffer_grid(
     venue: Venue,
 ) -> Vec<GridRow> {
     let mut rows = Vec::new();
+    // Research: `LAB_NO_GRID=1` skips the buffer grid (trend_pullback only).
+    if std::env::var("LAB_NO_GRID").is_ok_and(|v| v.trim() == "1") {
+        return rows;
+    }
     for exit in EXIT_BUFFERS_ATR {
         for entry in ENTRY_BUFFERS_ATR {
             let p = StrategyParams {

@@ -39,7 +39,7 @@ fn lookback() -> usize {
     std::env::var("LAB_BREAKOUT_BARS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| (4..=BREAKOUT_LOOKBACK).contains(n))
+        .filter(|n| (4..=crate::lab::signal_window().saturating_sub(4).max(BREAKOUT_LOOKBACK)).contains(n))
         .unwrap_or(BREAKOUT_LOOKBACK)
 }
 // The channel plus the bar being evaluated must fit in the lab's signal
