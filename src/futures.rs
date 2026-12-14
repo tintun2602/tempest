@@ -788,6 +788,9 @@ const ENTRY_CANDLES_FILE: &str = "entry-candles.txt";
 /// polls of slack for API hiccups, yet shorter than an hour, so the 1h RSI
 /// gate cannot change state inside the window.
 const ENTRY_FRESH_MS: u64 = 30 * 60 * 1000;
+/// The newest 1-minute candle may have opened at most this long ago to count
+/// as the live price.
+const LIVE_CANDLE_MAX_AGE_MS: u64 = 180_000;
 static ENTRY_CANDLE_UNSAVED_ALERTED: AtomicBool = AtomicBool::new(false);
 
 fn entry_candles_file() -> std::path::PathBuf {
@@ -1705,8 +1708,12 @@ async fn manage_symbol<E: FuturesExchange>(
     // the planned distance; no live price, no entry.
     let distance = (stop - snap.current_price).abs();
     let live = match ex.klines(symbol, "1m", 2).await {
+        // The candle must be current too: a halted symbol or a lagging API
+        // would otherwise hand back an old close as the live price. One from
+        // the future (clock skew) is fine.
         Ok(c) => c
             .last()
+            .filter(|c| now_ms().saturating_sub(c.open_time) <= LIVE_CANDLE_MAX_AGE_MS)
             .map(|c| c.close)
             .filter(|p| p.is_finite() && *p > 0.0),
         Err(e) if is_rate_limited(&e) => return Err(e),
@@ -3728,6 +3735,8 @@ mod tests {
         live_error: Option<String>,
         /// Every 1m klines request returns no candle.
         live_empty: bool,
+        /// How long ago the served 1m candle opened (default 30 s).
+        live_age_ms: Option<u64>,
     }
 
     impl Fake {
@@ -3771,14 +3780,15 @@ mod tests {
                         .and_then(|c| c.last())
                         .map_or(2_000.0, |c| c.close)
                 });
+                let open_time = now_ms().saturating_sub(self.live_age_ms.unwrap_or(30_000));
                 return Ok(vec![Candle {
-                    open_time: 0,
+                    open_time,
                     open: price,
                     high: price,
                     low: price,
                     close: price,
                     volume: 1.0,
-                    close_time: 1,
+                    close_time: open_time + 59_999,
                 }]);
             }
             self.push(format!("klines {symbol}"));
@@ -8782,6 +8792,60 @@ mod tests {
         nothing_placed_or_recorded(&ex, &dir, "gate");
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stale_one_minute_candle_is_no_live_price() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("live-stale");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let ex = Fake {
+            live_age_ms: Some(240_000),
+            ..entry_fake()
+        };
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        nothing_placed_or_recorded(&ex, &dir, "4 minutes old");
+        assert_eq!(count(&ex, "klines1m"), 1);
+        // A current one enters; so does one a little over the edge's inside.
+        for age in [0, 170_000] {
+            let dir = state_dir("live-current");
+            std::env::set_var("STATE_DIR", &dir);
+            let ex = Fake {
+                live_age_ms: Some(age),
+                ..entry_fake()
+            };
+            live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+            assert_eq!(markets(&ex).len(), 1, "{age}: {:?}", ex.log());
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rate_limited_live_price_call_reaches_the_back_off() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("live-limited");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let ex = Fake {
+            live_error: Some("Binance API error -1003: Too many requests".into()),
+            ..entry_fake()
+        };
+        let err = manage_symbol(
+            &ex,
+            &breakout_config(),
+            20,
+            "ETHUSDC",
+            None,
+            true,
+            true,
+            &quiet(),
+            &quiet_params(),
+            &mut Owned::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_rate_limited(&err), "{err}");
+        nothing_placed_or_recorded(&ex, &dir, "rate limited");
+    }
+
     // ----- one look per closed signal candle (entry-candles.txt) -----
 
     fn entry_fake_closing_at(last_close: u64) -> Fake {
@@ -9694,6 +9758,63 @@ mod tests {
             .unwrap();
         assert_eq!(own_legs(&dir)[0].pending, 1_962.37);
         assert_eq!(stop_prices(&ex), vec![2_100.0]);
+    }
+
+    /// Nothing was placed, moved, cancelled or bought.
+    fn no_order_touched(ex: &Fake, what: &str) {
+        let log = ex.log();
+        assert!(
+            !log.iter().any(|c| c.starts_with("trigger")
+                || c.starts_with("cancel")
+                || c.starts_with("market")),
+            "{what}: {log:?}"
+        );
+        assert_eq!(stop_prices(ex), vec![2_100.0], "{what}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_pending_retry_leaves_a_position_that_is_not_the_bots() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = quiet();
+        // The line matches the position and has a stop pending, but there is
+        // no record (his position), or a smaller one (he added to it).
+        for (name, record) in [
+            ("own-notmine-none", None),
+            ("own-notmine-smaller", Some(0.1)),
+        ] {
+            let dir = state_dir(name);
+            let _vars = OwnEnv::new(&dir, &[]);
+            let (ex, _) = own_pending_setup(&dir);
+            let mut owned = Owned::default();
+            if let Some(qty) = record {
+                owned.mark("ETHUSDC", true, qty).unwrap();
+            }
+            own_pass(&ex, &mut owned, &n, 1_950.0, false).await.unwrap();
+            no_order_touched(&ex, name);
+            assert_eq!(own_legs(&dir)[0].pending, 1_962.37, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_fill_the_line_did_not_know_of_is_not_taken_on_a_position_that_is_not_the_bots() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-notmine-bigger");
+        let _vars = OwnEnv::new(&dir, &[]);
+        // The line says 0.1; the position is 0.202 and no record covers it.
+        let (ex, _) = own_setup(true, 1_950.0, &dir);
+        {
+            let mut held = ex.positions.lock().unwrap();
+            held[0].amount = -0.202;
+            held[0].entry_price = 1_974.75;
+        }
+        let mut owned = Owned::default();
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, false)
+            .await
+            .unwrap();
+        no_order_touched(&ex, "bigger, not owned");
+        assert!(own_legs(&dir).is_empty(), "the line is dropped");
     }
 
     #[tokio::test]
