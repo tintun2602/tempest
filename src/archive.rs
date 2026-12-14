@@ -83,6 +83,10 @@ async fn fetch_csv(http: &reqwest::Client, url: &str) -> Result<Option<String>, 
         });
     if let Some(path) = &cache {
         if let Ok(bytes) = std::fs::read(path) {
+            // An empty cache file marks a file the archive does not publish.
+            if bytes.is_empty() {
+                return Ok(None);
+            }
             if let Ok(text) = unzip_first(&bytes) {
                 return Ok(Some(text));
             }
