@@ -35,7 +35,7 @@ use crate::strategy::{self, ShortDecision, Signal, StrategyParams};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const DEFAULT_LAB_DAYS: u64 = 120;
 /// Binance pagination makes very long windows slow; two years is plenty.
@@ -156,6 +156,8 @@ struct Feed {
     funding: Vec<(u64, f64)>,
     /// 1h candles, loaded only for the 1h timing filter (`ENTRY_RSI_1H`).
     hour: Vec<Candle>,
+    /// Research: 5m or 15m candles for `LAB_STOP_INTERVAL` (empty otherwise).
+    path: Vec<Candle>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +203,10 @@ struct OpenTrade {
     /// Best price since entry, for the trailing stop: the highest high on a
     /// long, the lowest low on a short.
     extreme: f64,
+    /// Research: the true best price since entry (`extreme` is the best price
+    /// as of the last ratchet) and a stop held until the signal bar closes.
+    best: f64,
+    pending: Option<f64>,
     /// Trend ATR at entry, held fixed as the live executor does.
     atr_at_entry: f64,
     /// Funding paid so far as a share of equity; negative when received.
@@ -413,6 +419,7 @@ async fn load_spot<M: MarketDataProvider>(
         .map_err(|e| format!("signal klines failed: {e}"))?;
     Ok(closed_only(Feed {
         hour: Vec::new(),
+        path: Vec::new(),
         trend,
         signal,
         funding: Vec::new(),
@@ -450,6 +457,21 @@ async fn load_futures(
     } else {
         Vec::new()
     };
+    let path = match stop_interval() {
+        Some(iv) if iv == "5m" || iv == "15m" => {
+            let c = archive::futures_klines(http, symbol, iv, signal_start, end).await?;
+            let ms: u64 = if iv == "5m" { 300_000 } else { 900_000 };
+            let expected = (end - signal_start) / ms;
+            warn!(
+                "lab {symbol}: {} {iv} path candles loaded, {} expected, {} missing",
+                c.len(),
+                expected,
+                expected.saturating_sub(c.len() as u64)
+            );
+            c
+        }
+        _ => Vec::new(),
+    };
     if signal.is_empty() {
         return Err("no futures candles in the archive".into());
     }
@@ -465,6 +487,7 @@ async fn load_futures(
     }
     Ok(closed_only(Feed {
         hour,
+        path,
         trend,
         signal,
         funding,
@@ -476,6 +499,9 @@ async fn load_futures(
 /// (futures only), so a rule can be checked on a period it was never tuned
 /// on. Defaults to now.
 fn lab_end_ms(now: u64) -> u64 {
+    // Research: `LAB_NOW_MS` freezes the clock the window is counted back from
+    // (the window start moves with the time of day otherwise).
+    let now = std::env::var("LAB_NOW_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(now);
     let days_ago = std::env::var("LAB_END_DAYS_AGO")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -487,6 +513,7 @@ fn closed_only(mut feed: Feed) -> Feed {
     let now = now_ms();
     feed.trend.retain(|c| c.close_time <= now);
     feed.signal.retain(|c| c.close_time <= now);
+    feed.path.retain(|c| c.close_time <= now);
     feed
 }
 
@@ -504,6 +531,35 @@ fn extend_funding(funding: &mut Vec<(u64, f64)>, until_ms: u64) {
         funding.push((t, mean));
         t += FUNDING_INTERVAL_MS;
     }
+}
+
+/// Research: the candles on which the path inside a signal bar is resolved
+/// (exit tests, add triggers): `LAB_STOP_INTERVAL=1h|15m|5m`; `LAB_STOP_HOURLY=1`
+/// is an alias for `1h`. Unset: the signal bar itself.
+fn stop_interval() -> Option<&'static str> {
+    static IV: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *IV.get_or_init(|| {
+        match std::env::var("LAB_STOP_INTERVAL").unwrap_or_default().trim() {
+            "1h" => Some("1h"),
+            "15m" => Some("15m"),
+            "5m" => Some("5m"),
+            _ if std::env::var("LAB_STOP_HOURLY").is_ok_and(|v| v.trim() == "1") => Some("1h"),
+            _ => None,
+        }
+    })
+}
+
+/// Research: `LAB_RATCHET=bar` moves break-even, keep and trail only at the
+/// close of each signal bar (from the best price since the last move); the
+/// default `path` moves them on every path candle.
+fn ratchet_bar() -> bool {
+    std::env::var("LAB_RATCHET").is_ok_and(|v| v.trim() == "bar")
+}
+
+/// Research: `LAB_ADD_STOP=bar` holds the stop an add sets until the close of
+/// the signal bar; default `now` (effective from the next path candle).
+fn add_stop_bar() -> bool {
+    std::env::var("LAB_ADD_STOP").is_ok_and(|v| v.trim() == "bar")
 }
 
 /// Replay one pair. Pure, so it is testable on synthetic candles.
@@ -532,7 +588,8 @@ fn simulate(
     // open until its stop (or the end of the window) instead of closing it on
     // the strategy's own exit signal.
     let no_signal_exit = std::env::var("LAB_NO_SIGNAL_EXIT").is_ok_and(|v| v.trim() == "1");
-    let stop_hourly = std::env::var("LAB_STOP_HOURLY").is_ok_and(|v| v.trim() == "1");
+    let path_iv = stop_interval();
+    let ratchet_on_bar = ratchet_bar();
 
     for j in 0..signal.len() {
         let bar = &signal[j];
@@ -547,17 +604,20 @@ fn simulate(
         // 1h candles inside this signal bar instead of on the bar itself (entries,
         // signal exits, the lock and funding stay on the signal bar).
         let subs: Vec<&Candle> = {
-            let hours = if stop_hourly {
-                let lo = feed.hour.partition_point(|h| h.open_time < bar.open_time);
-                let hi = feed.hour.partition_point(|h| h.close_time <= bar.close_time);
-                feed.hour.get(lo..hi.max(lo)).unwrap_or(&[])
-            } else {
-                &[]
+            let src: &[Candle] = match path_iv {
+                Some("1h") => &feed.hour,
+                Some(_) => &feed.path,
+                None => &[],
             };
-            if hours.is_empty() { vec![bar] } else { hours.iter().collect() }
+            let lo = src.partition_point(|h| h.open_time < bar.open_time);
+            let hi = src.partition_point(|h| h.close_time <= bar.close_time);
+            let cs = src.get(lo..hi.max(lo)).unwrap_or(&[]);
+            if cs.is_empty() { vec![bar] } else { cs.iter().collect() }
         };
+        let n_subs = subs.len();
         for (k, slot) in open.iter_mut().enumerate() {
-            for bar in subs.iter().copied() {
+            for (si, bar) in subs.iter().copied().enumerate() {
+                let last_sub = si + 1 == n_subs;
                 let Some(pos) = slot.as_mut() else { break };
                 // A stop touched in the same bar wins, as everywhere in the lab.
                 let stopped = if pos.short {
@@ -577,19 +637,22 @@ fn simulate(
                 } else {
                     // Ratchet after the exit test, never before it.
                     if pos.short {
-                        pos.extreme = pos.extreme.min(bar.low);
+                        pos.best = pos.best.min(bar.low);
                     } else {
-                        pos.extreme = pos.extreme.max(bar.high);
+                        pos.best = pos.best.max(bar.high);
                     }
-                    if params.breakeven_reached(pos.short, pos.entry_price, pos.extreme, venue.leverage)
-                    {
-                        pos.stop = if pos.short {
-                            pos.stop.min(pos.entry_price)
-                        } else {
-                            pos.stop.max(pos.entry_price)
-                        };
+                    if !ratchet_on_bar || last_sub {
+                        pos.extreme = pos.best;
+                        if params.breakeven_reached(pos.short, pos.entry_price, pos.extreme, venue.leverage)
+                        {
+                            pos.stop = if pos.short {
+                                pos.stop.min(pos.entry_price)
+                            } else {
+                                pos.stop.max(pos.entry_price)
+                            };
+                        }
+                        ratchet_ladder(pos);
                     }
-                    ratchet_ladder(pos);
                     if let Some(info) = add_to_winner(pos, bar, costs, params) {
                         log_add(kinds[k].name(), pos, info);
                         // Research: `LAB_PYRAMID_SAMEBAR` lets the add's new stop act
@@ -638,6 +701,13 @@ fn simulate(
                                 t.reason = "stop";
                                 trades.push(t);
                                 *slot = None;
+                            }
+                        }
+                    }
+                    if last_sub {
+                        if let Some(pos) = slot.as_mut() {
+                            if let Some(p) = pos.pending.take() {
+                                pos.stop = if pos.short { pos.stop.min(p) } else { pos.stop.max(p) };
                             }
                         }
                     }
@@ -835,6 +905,8 @@ fn open_position(
         target,
         notional: (risk_per_trade / stop_pct).min(MAX_NOTIONAL_FRACTION * venue.leverage),
         extreme: entry_price,
+        best: entry_price,
+        pending: None,
         atr_at_entry: atr,
         funding: 0.0,
         liquidation,
@@ -1014,6 +1086,7 @@ fn add_to_winner(
     pos.notional += part;
     pos.entry_price = pos.notional / qty;
     pos.adds += 1;
+    let stop_before = pos.stop;
     match pyramid_stop_rule() {
         1 => {
             let gain = qty_before
@@ -1052,6 +1125,16 @@ fn add_to_winner(
             return None;
         }
     }
+    let stop_after = effective_stop(pos, params);
+    if add_stop_bar() && pos.stop != stop_before {
+        // Research: the new stop only takes effect at the close of the signal bar.
+        let p = pos.stop;
+        pos.stop = stop_before;
+        pos.pending = Some(match pos.pending {
+            Some(q) => if pos.short { q.min(p) } else { q.max(p) },
+            None => p,
+        });
+    }
     Some(AddInfo {
         time: bar.close_time,
         index: pos.adds,
@@ -1061,7 +1144,7 @@ fn add_to_winner(
         notional_before,
         notional_after: pos.notional,
         avg_after: pos.entry_price,
-        stop_after: effective_stop(pos, params),
+        stop_after,
     })
 }
 
@@ -1347,9 +1430,9 @@ fn close(
         initial_stop: pos.initial_stop,
         exit_price,
         peak_gain: if pos.short {
-            (pos.entry_price - pos.extreme) / pos.entry_price
+            (pos.entry_price - pos.best) / pos.entry_price
         } else {
-            (pos.extreme - pos.entry_price) / pos.entry_price
+            (pos.best - pos.entry_price) / pos.entry_price
         },
         first_entry: pos.first_entry,
         adds: pos.adds,
@@ -1905,6 +1988,7 @@ mod tests {
         let warmup_end = signal[34].close_time;
         let feed = Feed {
             hour: Vec::new(),
+        path: Vec::new(),
             trend,
             signal,
             funding: Vec::new(),
@@ -1952,6 +2036,7 @@ mod tests {
             .collect();
         Feed {
             hour: Vec::new(),
+        path: Vec::new(),
             trend,
             signal,
             funding,
@@ -2089,6 +2174,8 @@ mod tests {
             target: 110.0,
             notional: 0.5,
             extreme: 100.0,
+            best: 100.0,
+            pending: None,
             atr_at_entry: 2.0,
             funding: 0.0,
             liquidation: None,
@@ -2481,6 +2568,7 @@ mod tests {
             .collect();
         Feed {
             hour: Vec::new(),
+        path: Vec::new(),
             trend,
             signal,
             funding,
@@ -2509,6 +2597,7 @@ mod tests {
                 let cutoff = full.signal[cut].close_time;
                 let part = Feed {
                     hour: Vec::new(),
+        path: Vec::new(),
                     trend: full
                         .trend
                         .iter()
