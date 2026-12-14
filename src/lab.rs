@@ -566,6 +566,20 @@ fn simulate(
                 ratchet_ladder(pos);
                 if let Some(info) = add_to_winner(pos, bar, costs, params) {
                     log_add(kinds[k].name(), pos, info);
+                    // Research, pessimistic bound: `LAB_PYRAMID_SAMEBAR=1` lets the
+                    // add's new stop act inside the bar that made the add, as if
+                    // the bar's extreme came after the add.
+                    if pyramid_samebar() {
+                        let stop = effective_stop(pos, params);
+                        let hit = if pos.short { bar.high >= stop } else { bar.low <= stop };
+                        if hit {
+                            let fill = if pos.short { costs.buy_fill(stop) } else { costs.sell_fill(stop) };
+                            let mut t = close(kinds[k], pos, fill, false, bar, split_time, costs);
+                            t.reason = "stop";
+                            trades.push(t);
+                            *slot = None;
+                        }
+                    }
                 }
             }
         }
@@ -840,6 +854,10 @@ fn pyramid_keep() -> f64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| (0.0..=1.0).contains(v))
         .unwrap_or(0.5)
+}
+
+fn pyramid_samebar() -> bool {
+    std::env::var("LAB_PYRAMID_SAMEBAR").is_ok_and(|v| v.trim() == "1")
 }
 
 fn pyramid_stop_rule() -> u8 {
