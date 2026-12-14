@@ -339,7 +339,7 @@ fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
     }
 }
 
-fn write_adds_csv(path: &str, symbol: &str, rows: &[(&'static str, u64, f64, AddInfo)]) {
+fn write_adds_csv(path: &str, symbol: &str, rows: &[AddRow]) {
     use std::io::Write;
     let new = !std::path::Path::new(path).exists();
     let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
@@ -809,8 +809,8 @@ struct AddInfo {
 
 /// Rows of `LAB_ADDS_CSV`, collected only while the main simulation of a
 /// symbol runs (the buffer grid re-simulates and must not log).
-static ADD_LOG: std::sync::Mutex<Option<Vec<(&'static str, u64, f64, AddInfo)>>> =
-    std::sync::Mutex::new(None);
+type AddRow = (&'static str, u64, f64, AddInfo);
+static ADD_LOG: std::sync::Mutex<Option<Vec<AddRow>>> = std::sync::Mutex::new(None);
 
 fn log_add(strategy: &'static str, pos: &OpenTrade, info: AddInfo) {
     if let Ok(mut g) = ADD_LOG.lock() {
