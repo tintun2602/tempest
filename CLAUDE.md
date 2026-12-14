@@ -76,6 +76,18 @@ when the position is not exactly the one the state describes (`/var/lib/tempest/
 adds done, held quantity and entry, pending stop); the ownership record follows the position after each fill, so the
 owner's own add still hands the position over. Ten times the account from the first order is not possible: the stop
 would lie behind liquidation. Unset or 1 turns it off. Separate from the watch pyramid for the owner's positions.
+**Initial stop and entry (2026-12-14):** `STOP_ATR` is unset, so the initial stop stays 1.5 x the daily ATR (about
+10 % now) and the first position about 3x the account (margin about 5 USDC at 54). The owner asked for a far bigger
+first margin («hvorfor er margin bare 5? Kunne vært 30 dollar eller mer også»); the lab said no at every stop width
+(see «What the lab showed»), so it was not set, and he was told he can still have it with one word. An entry is sized
+and stopped from the live price (the newest 1-minute candle) with the planned stop distance, skipped when that price
+is a full stop distance or more from the signal candle's close, and made only within 30 minutes of that candle's close
+and once per candle and pair (`/var/lib/tempest/entry-candles.txt`; holding the bot's own position while a candle is
+the last closed one uses it up). That is how the lab enters: no second entry on the same candle after a stop-out, no
+late entry when the 1h gate or a slot opens, none on a stale candle after a restart. Startup no longer sets leverage
+on any pair (only the bot's own entry does); a stop still pending after an add is retried every cycle whatever is
+paused, halted or locked; the emergency stop for a bot position found without one is `STOP_ATR` x ATR from the mark
+and never more than 80 % of the way to liquidation.
 `LOCK_RSI=15`, `LOCK_PCT=50` (owner, 2026-11-21): daily RSI under 15 on a short (over 85 on a
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
@@ -109,7 +121,8 @@ off.
 ## Code map
 
 - `src/futures.rs`: the live futures loop (positions and orders read from the
-  exchange each cycle; `Owned` = the positions the bot opened, `own_pyramid_*` = scaling into them, `watch_services` =
+  exchange each cycle; `Owned` = the positions the bot opened, `own_pyramid_*` = scaling into them, `entry_candle_use` = one entry look per
+  closed signal candle, `watch_services` =
   what the owner's manual positions get; stop, plus a 2R target unless the trailing stop is on,
   as Algo Orders; rate-limit back-off).
 - `src/exchange/binance_futures.rs`: Binance futures REST adapter.
@@ -166,17 +179,47 @@ included):**
   a small gain. Steps of 1 and 1.5 ATR add nothing; adds with the stop left
   alone or moved only to the first fill make more R but ruin the account
   far more often; the share kept is flat from 25 to 50 % and worse at 67 %.
-  Toward 1000 at 30 % risk and three slots: 34-37 % within 12 months against
-  26-27 %, ruin about 57 % either way; in the 2023-26 months alone no gain.
+  Toward 1000 at 30 % risk and three slots: 37-38 % within 12 months against
+  27 %, ruin 50-51 % against 47 % (24 months: 43-44 % and 55-56 % against 37 %
+  and 57 %); in the 2023-26 months alone no gain.
   The result leans on what happens inside the add's 4h bar (replayed hour by
   hour it holds; if every add were stopped at once it would lose).
+- Initial stop width (2026-12-14, same lab, seven pairs; k x the daily ATR,
+  R in units of each variant's own risk): a tighter stop raises the edge per
+  unit of risk (avg +0.14 R at k=1.5, +0.21 at 1.0, +0.24 at 0.5; PF 1.68,
+  1.73, 1.48) but ends far more trades at the full stop (8 %, 22 %, 45 %) and
+  loses the account more often in every cell tested. Toward 1000 within 12
+  months at 30 % risk, three slots, with the adds (goal % / ruin %): k=1.5
+  38/50, k=1.0 (first position 5x the account) 25/72, k=0.75 18/81, k=0.5
+  (9.5x, the margin cap at 30x and three slots) 6/94; without adds 27/47,
+  26/65, 20/77, 11/88. Less risk on a tighter stop (the same position size)
+  comes out about the same once the adds are on (k=1.0 at 20 %: 37/46). k=2.0 has the
+  lowest ruin (22/34 at 30 %, no adds) and the lowest R. 0.25 % extra
+  slippage on stop exits takes the live setting from 44/55 to 30/69 at 24
+  months. Own bootstrap reproduced the cells within 4 points.
+- Risk level with the adds on (same study): 20 % risk gives the same chance
+  of 1000 within 12 months as 30 % (37 against 38 %) with 28 against 50 %
+  ruin, and 56/35 against 44/55 at 24 months. The owner chose 30 % on
+  2026-12-14 before the adds existed and has been told.
+- Stop timing (same study, `LAB_STOP_HOURLY`: break-even, keep, trail and
+  the adds with their stops run on 1h candles instead of closed 4h bars; the
+  live bot moves stops every 5 minutes, which is not tested): without adds
+  +83 R against +92 and the same account odds (27/50 against 27/47 at 12
+  months, 30 % risk); with the adds +113 R against +158 and 28/59 against
+  38/50 (20 % risk: 25/30 against 37/28). With fast stop moves the adds add R
+  but no longer improve the account odds. Next test: stops moved only on
+  closed 4h candles (path replayed hourly) against 5-minute moves, and the
+  late entries the live bot used to take.
 - Lab use: USDC perpetuals start in 2024, so older windows need the USDT
   symbols; at `LEVERAGE` above about 5 the lab refuses most breakout entries
   (isolated liquidation inside the stop), so run it at 2 with
   `BREAKEVEN_ROI_PCT` scaled to the same price move. Branch `lab-trades`
   (research, not in master): `LAB_TRADES_CSV` dumps every trade,
   `LAB_ARCHIVE_CACHE` caches the downloads, `LAB_KEEP_PCT`/`LAB_KEEP_FROM`
-  are the keep rule, `LAB_NO_SIGNAL_EXIT=1` drops the 10-bar exit.
+  are the keep rule, `LAB_NO_SIGNAL_EXIT=1` drops the 10-bar exit. `LAB_STOP_ATR` is the
+  initial stop, `LAB_PYRAMID_MAXX=f:X:C` the live size caps for adds,
+  `LAB_STOP_HOURLY=1` hourly stop management (reports in
+  `docs/lab-2026-12-10/`, the last one `stop_report.md`).
 
 ## Rules
 
