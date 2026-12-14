@@ -20,3 +20,13 @@ on every signal family.
 Together with the lab's own `docs/lab-2026-12-10/fivemin_report.md` and
 `fast_strategies_report.md`: no 5-minute tactic has an edge for this account.
 The `*.pkl` data files are not kept here.
+
+- `broad/report.md`: slower families on the 41 USDC coins at 1h, funding charged
+  (536 configurations: funding carry and extremes, cross-sectional momentum and
+  reversal, residual versions, two own ideas). Three rules qualified in
+  development; none passed the test (net > 0 with daily t >= 2). The one with a
+  persistent sign: residual 7-day momentum, long the strongest and short the
+  weakest coin, rebalanced every 8 hours: +48 bps a day of gross notional in
+  development (t 3.4), +18 in the test (t 1.2; price part t 2.2, costs take
+  half), worst test month -49 % at 1x gross. Not established; worth a forward
+  test on paper.

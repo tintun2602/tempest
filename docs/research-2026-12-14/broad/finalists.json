@@ -1,0 +1,7 @@
+{"frozen":"2026-12-14, before the TEST panel was built",
+"universe":"41 USDC-margined perpetuals alive 2026-11 (see report), history from the USDT twin, a coin enters from its first full month; hourly klines",
+"finalists":[
+{"id":"A","family":"F4 residual momentum","params":{"L":168,"hold":8,"k":1,"mode":"mom"},"rule":"every 8h at 00,08,16 UTC (decision uses closes up to the bar before the trade bar, last closed bar skipped): score = R_coin - beta*R_BTC, R = C[t-2]/C[t-2-168]-1 (hourly closes), beta = rolling 720h cov/var of hourly returns vs BTC (shifted 1); long the top-1 and short the bottom-1 score among eligible coins (>= 8 eligible), each leg 50% of gross; trade at the open of the 1h bar; hold 8h."},
+{"id":"B","family":"F4 residual momentum","params":{"L":168,"hold":8,"k":2,"mode":"mom"},"rule":"as A with top-2 long and bottom-2 short, each coin 25% of gross"},
+{"id":"C","family":"F1 funding, long only","params":{"avg":0,"k":2,"hold":24,"mode":"long","thr":true},"rule":"every 24h at 00:00 UTC: rank coins by the last settled funding rate before the decision (events with timestamp < trade time); take the 2 most negative; trade only if mean(funding of the 2 highest-funding coins) - mean(funding of the 2 lowest) > 0.0032*8/24 per 8h (round-trip cost threshold); long the 2 lowest-funding coins, 50% each, 100% gross; else flat; hold 24h."}],
+"costs":"fee 4 bps/side (5 as variant) + slippage 1 bp BTC/ETH, 3 bps BNB/XRP/SOL/DOGE/ADA, 6 bps others; x1.5 stress; funding charged/credited at each funding timestamp while held; costs on turnover"}
