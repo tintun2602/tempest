@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::sleep;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const DEFAULT_LEVERAGE: u32 = 3;
 /// The owner's ceiling. Positions are still sized from RISK_PER_TRADE_PCT at
@@ -778,6 +778,65 @@ async fn cancel_own_leftovers<E: FuturesExchange>(
 
 const OWN_PYRAMID_FILE: &str = "own-pyramid.txt";
 
+/// `SYMBOL close_time_ms` per pair: the newest signal candle used up for
+/// entries. The lab evaluates a pair once per closed candle, at its close; the
+/// live loop sees the same closed candle every cycle for hours, so without
+/// this it would re-enter right after a stop-out, enter hours late when the
+/// 1h gate or a slot opens, or enter on a stale candle after a restart.
+const ENTRY_CANDLES_FILE: &str = "entry-candles.txt";
+/// An entry is made only this long after its candle closed: several 5-minute
+/// polls of slack for API hiccups, yet shorter than an hour, so the 1h RSI
+/// gate cannot change state inside the window.
+const ENTRY_FRESH_MS: u64 = 30 * 60 * 1000;
+static ENTRY_CANDLE_UNSAVED_ALERTED: AtomicBool = AtomicBool::new(false);
+
+fn entry_candles_file() -> std::path::PathBuf {
+    crate::risk::state_dir_from_env().join(ENTRY_CANDLES_FILE)
+}
+
+/// The used-up candles per pair. Lines that do not parse are ignored; a file
+/// that cannot be read counts as empty (and is warned about unless absent).
+fn entry_candles_load(file: &std::path::Path) -> std::collections::BTreeMap<String, u64> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("{}: not read: {e}", file.display());
+            }
+            return Default::default();
+        }
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [sym, ms] if ms.parse::<u64>().is_ok() => {
+                map.insert(sym.to_string(), ms.parse::<u64>().unwrap_or(0));
+            }
+            _ => warn!("{}: ignoring line {line:?}", file.display()),
+        }
+    }
+    map
+}
+
+/// Use up the candle closing at `close_time` for `symbol`. Written only when
+/// the stored value changes; it never goes back.
+fn entry_candle_use(symbol: &str, close_time: u64) -> Result<(), String> {
+    let file = entry_candles_file();
+    let mut map = entry_candles_load(&file);
+    if map.get(symbol).is_some_and(|t| *t >= close_time) {
+        return Ok(());
+    }
+    map.insert(symbol.to_string(), close_time);
+    let mut text = String::new();
+    for (s, t) in &map {
+        text.push_str(&s.to_string());
+        text.push(' ');
+        text.push_str(&t.to_string());
+        text.push('\n');
+    }
+    write_atomic(&file, &text)
+}
+
 /// `PYRAMID_PARTS` and friends: scale into the bot's own winners, in equal
 /// parts. Off unless `PYRAMID_PARTS` is 2 or more (5 at most).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1462,6 +1521,15 @@ async fn manage_symbol<E: FuturesExchange>(
             &RETRY_DELAYS,
         )
         .await?;
+        // Holding the bot's own position on this candle uses it up: the lab
+        // gives no entry on a candle that closes with a position open.
+        if let (Ok((_, signal)), true) = (candles.as_ref(), owned.is_owned(pos)) {
+            if let Some(c) = signal.last() {
+                if let Err(e) = entry_candle_use(symbol, c.close_time) {
+                    warn!("{symbol}: entry candle not saved: {e}");
+                }
+            }
+        }
         // A stop still pending after an add is retried whatever else is off.
         let synced = own_pending_retry(ex, &filters, pos, notifier, owned).await?;
         // Before the break-even rule: once that has moved the stop, the
@@ -1588,6 +1656,32 @@ async fn manage_symbol<E: FuturesExchange>(
         Action::OpenShort { stop } => (true, stop),
         _ => return Ok(Traded::Nothing),
     };
+    // One look per closed candle, while it is fresh (see ENTRY_CANDLES_FILE).
+    let last_close = signal.last().map_or(0, |c| c.close_time);
+    let age = now_ms().saturating_sub(last_close);
+    let skip = if age > ENTRY_FRESH_MS {
+        Some("is older than the entry window")
+    } else if last_close
+        <= entry_candles_load(&entry_candles_file())
+            .get(symbol)
+            .copied()
+            .unwrap_or(0)
+    {
+        Some("was already used up (position held, or entered on it)")
+    } else {
+        None
+    };
+    if let Some(why) = skip {
+        let poll_ms = config.poll_interval_secs * 1000;
+        let label = if short { "SHORT" } else { "LONG" };
+        // Loud once, on the first cycle past the window; quiet otherwise.
+        if age > ENTRY_FRESH_MS && age < ENTRY_FRESH_MS + 2 * poll_ms {
+            info!("{symbol}: {label} signal skipped: its candle {why} (closed {age} ms ago)");
+        } else {
+            debug!("{symbol}: {label} signal skipped: its candle {why} (closed {age} ms ago)");
+        }
+        return Ok(Traded::Nothing);
+    }
     if params.entry_rsi_1h > 0.0 {
         let mut hours = ex.klines(symbol, "1h", 100).await?;
         let now = now_ms();
@@ -1678,6 +1772,18 @@ async fn manage_symbol<E: FuturesExchange>(
             &format!(
                 "\u{1f6a8} Ownership record not saved ({e}). No new entries until it can be written."
             ),
+        )
+        .await;
+        return Ok(Traded::Nothing);
+    }
+    // The candle is used up before the order goes out; if that cannot be
+    // written, no entry (it could repeat every cycle), and the record goes.
+    if let Err(e) = entry_candle_use(symbol, last_close) {
+        clear_record(owned, symbol, notifier).await;
+        ownership_alert(
+            notifier,
+            &ENTRY_CANDLE_UNSAVED_ALERTED,
+            &format!("\u{1f6a8} Entry candle not saved ({e}). No entry on {symbol} until it can be written."),
         )
         .await;
         return Ok(Traded::Nothing);
@@ -7191,10 +7297,18 @@ mod tests {
 
     /// Steadily rising candles ending in a close above every earlier high:
     /// a breakout long on any timeframe, with a usable ATR.
+    /// The breakout series, the last candle closed a minute ago: inside the
+    /// entry window (`ENTRY_FRESH_MS`), as a live signal is.
     fn breakout_candles() -> Vec<Candle> {
-        (0..250)
+        breakout_candles_closing_at(now_ms() - 60_000)
+    }
+
+    /// The breakout series with its last candle closing at `last_close`, the
+    /// ones before it a minute apart.
+    fn breakout_candles_closing_at(last_close: u64) -> Vec<Candle> {
+        (0..250u64)
             .map(|i| {
-                let close = 1_000.0 + 2.0 * f64::from(i);
+                let close = 1_000.0 + 2.0 * i as f64;
                 Candle {
                     open_time: 0,
                     open: close,
@@ -7202,7 +7316,7 @@ mod tests {
                     low: close - 1.0,
                     close,
                     volume: 1.0,
-                    close_time: 1,
+                    close_time: last_close - (249 - i) * 60_000,
                 }
             })
             .collect()
@@ -8666,6 +8780,189 @@ mod tests {
         live_cycle(&ex, &breakout_config(), &params).await;
         assert_eq!(count(&ex, "klines1m"), 0, "{:?}", ex.log());
         nothing_placed_or_recorded(&ex, &dir, "gate");
+    }
+
+    // ----- one look per closed signal candle (entry-candles.txt) -----
+
+    fn entry_fake_closing_at(last_close: u64) -> Fake {
+        Fake {
+            candles: Some(breakout_candles_closing_at(last_close)),
+            ..entry_fake()
+        }
+    }
+
+    fn used_candle(dir: &std::path::Path) -> Option<u64> {
+        entry_candles_load(&dir.join(ENTRY_CANDLES_FILE))
+            .get("ETHUSDC")
+            .copied()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_entry_needs_a_candle_inside_the_window() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let dir = state_dir("fresh-old");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let old = entry_fake_closing_at(now - ENTRY_FRESH_MS - 60_000);
+        live_cycle(&old, &breakout_config(), &quiet_params()).await;
+        nothing_placed_or_recorded(&old, &dir, "stale");
+        assert!(!dir.join(ENTRY_CANDLES_FILE).exists());
+        assert_eq!(count(&old, "klines1m"), 0, "stopped before the live price");
+        let inside = entry_fake_closing_at(now - ENTRY_FRESH_MS + 120_000);
+        live_cycle(&inside, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&inside).len(), 1, "{:?}", inside.log());
+        assert_eq!(used_candle(&dir), Some(now - ENTRY_FRESH_MS + 120_000));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_candle_is_used_once_even_after_a_stop_out_and_a_restart() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("fresh-once");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let t = now_ms() - 120_000;
+        let first = entry_fake_closing_at(t);
+        live_cycle(&first, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&first).len(), 1, "{:?}", first.log());
+        assert_eq!(used_candle(&dir), Some(t));
+        // The position is gone (stopped out): later cycles, each with fresh
+        // state loaded from disk as after a restart, see the same candle.
+        for _ in 0..3 {
+            let again = entry_fake_closing_at(t);
+            live_cycle(&again, &breakout_config(), &quiet_params()).await;
+            nothing_placed_or_recorded_except_record(&again);
+        }
+        assert_eq!(used_candle(&dir), Some(t));
+        // The next candle closes with a signal: one more entry.
+        let next = entry_fake_closing_at(t + 60_000);
+        live_cycle(&next, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&next).len(), 1, "{:?}", next.log());
+        assert_eq!(used_candle(&dir), Some(t + 60_000));
+    }
+
+    fn nothing_placed_or_recorded_except_record(ex: &Fake) {
+        let log = ex.log();
+        assert!(
+            !log.iter().any(|c| c.starts_with("market")
+                || c.starts_with("trigger")
+                || c.starts_with("leverage")),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn holding_the_bots_position_uses_the_candle_up() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("fresh-held");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let t = now_ms() - 120_000;
+        let (mut ex, mut owned) = own_setup(false, 2_000.0, &dir);
+        ex.candles = Some(breakout_candles_closing_at(t));
+        own_pass(&ex, &mut owned, &quiet(), 2_000.0, true)
+            .await
+            .unwrap();
+        assert_eq!(used_candle(&dir), Some(t));
+        let written = std::fs::read_to_string(dir.join(ENTRY_CANDLES_FILE)).unwrap();
+        assert_eq!(written, format!("ETHUSDC {t}\n"));
+        // Gone again: the same candle gives nothing, the next one does.
+        let same = entry_fake_closing_at(t);
+        live_cycle(&same, &breakout_config(), &quiet_params()).await;
+        assert!(markets(&same).is_empty(), "{:?}", same.log());
+        let next = entry_fake_closing_at(t + 60_000);
+        live_cycle(&next, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&next).len(), 1, "{:?}", next.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_owners_position_does_not_use_a_candle() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("fresh-owner");
+        let _vars = OwnEnv::new(&dir, &[]);
+        // Through a whole cycle: no record, so the position is the owner's.
+        let ex = entry_fake();
+        ex.positions
+            .lock()
+            .unwrap()
+            .push(foreign_position("ETHUSDC", 0.5, 2_000.0));
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert!(!dir.join(ENTRY_CANDLES_FILE).exists());
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        // And straight into manage_symbol, which is the bot's path only.
+        let pos = foreign_position("ETHUSDC", 0.5, 2_000.0);
+        manage_symbol(
+            &ex,
+            &breakout_config(),
+            20,
+            "ETHUSDC",
+            Some(&pos),
+            true,
+            true,
+            &quiet(),
+            &quiet_params(),
+            &mut Owned::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!dir.join(ENTRY_CANDLES_FILE).exists());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_entry_candle_that_cannot_be_saved_means_no_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("fresh-unsaved");
+        let _vars = OwnEnv::new(&dir, &[]);
+        ENTRY_CANDLE_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
+        // A directory where the file should be: the write fails.
+        std::fs::create_dir(dir.join(ENTRY_CANDLES_FILE)).unwrap();
+        let n = quiet();
+        for _ in 0..2 {
+            let ex = entry_fake();
+            let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+            let mut owned = Owned::load(dir.join(OWNED_FILE));
+            run_cycle(
+                &ex,
+                &breakout_config(),
+                20,
+                &mut risk,
+                &n,
+                &quiet_params(),
+                no_wallet(),
+                &mut owned,
+            )
+            .await
+            .unwrap();
+            nothing_placed_or_recorded_except_record(&ex);
+            assert!(!owned.has("ETHUSDC"));
+            assert!(!Owned::load(dir.join(OWNED_FILE)).has("ETHUSDC"));
+        }
+        // (The global status tracker may add its own messages from other tests.)
+        let sent: Vec<String> = n
+            .sent()
+            .into_iter()
+            .filter(|m| m.contains("Entry candle not saved"))
+            .collect();
+        assert_eq!(sent.len(), 1, "one alert only: {sent:?}");
+        ENTRY_CANDLE_UNSAVED_ALERTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_entry_candle_file_is_read_tolerantly() {
+        let dir = state_dir("fresh-load");
+        let file = dir.join(ENTRY_CANDLES_FILE);
+        std::fs::write(
+            &file,
+            "ETHUSDC 123\nnonsense\nBTCUSDC x\n\nSOLUSDC 7 8\nXRPUSDC 9\n",
+        )
+        .unwrap();
+        let map = entry_candles_load(&file);
+        assert_eq!(map.len(), 2, "{map:?}");
+        assert_eq!(map["ETHUSDC"], 123);
+        assert_eq!(map["XRPUSDC"], 9);
+        assert!(entry_candles_load(&dir.join("missing")).is_empty());
     }
 
     // ----- scaling into the bot's own winners (PYRAMID_PARTS) -----

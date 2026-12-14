@@ -300,6 +300,22 @@ The bot no longer changes leverage at startup, on any pair. It sets its
 `LEVERAGE` right before its own entry, so a pair where the owner only has
 resting orders keeps the leverage he chose.
 
+## One look per closed candle (`entry-candles.txt`)
+
+As in the lab, a pair is looked at for an entry once per closed signal
+candle. The state file `entry-candles.txt` (in the state directory, one line
+`SYMBOL close_time_ms` per pair, never cleared when a pair goes flat) holds
+the newest candle already used up. A candle is used up when the bot holds its
+own position on the pair while that candle is the last closed one, or when the
+bot sends an entry order on it. A flat pair makes no entry on a candle that is
+used up, so a stop-out (or a break-even stop) cannot re-enter on the same
+candle, and none on a candle that closed more than 30 minutes ago
+(`ENTRY_FRESH_MS`: slack for a few missed 5-minute polls, but under an hour,
+so the 1h RSI gate cannot change inside it), so a restart or a slot that
+opens hours later does not enter on a stale signal. If the file cannot be
+written the entry is not made, the ownership record is taken back and one
+Telegram alert is sent. The owner's own positions never write it.
+
 ## Day to day
 
 | Task | Command |
