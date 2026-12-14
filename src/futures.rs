@@ -168,7 +168,7 @@ pub async fn run(config: &Config) {
     // futures permission must not end the process. Hedge mode is the one
     // refusal that stands until someone changes the account.
     let equity = loop {
-        match startup(&client, config, &settings, &owned).await {
+        match startup(&client, config, &settings).await {
             Ok((equity, report)) => {
                 info!("{report}");
                 notifier.send(&report).await;
@@ -324,14 +324,13 @@ where
     result
 }
 
-/// Refuse to trade an account the loop cannot reason about, set leverage, and
+/// Refuse to trade an account the loop cannot reason about and
 /// say which pairs this balance can actually trade. Returns starting equity
 /// and the startup report.
 async fn startup<E: FuturesExchange>(
     ex: &E,
     config: &Config,
     settings: &FuturesSettings,
-    owned: &Owned,
 ) -> Result<(f64, String), String> {
     if ex.hedge_mode().await? {
         return Err(HEDGE_MODE_REFUSAL.into());
@@ -355,24 +354,11 @@ async fn startup<E: FuturesExchange>(
          most per position `{max_notional:.2}`",
         account.equity, account.available, settings.leverage
     )];
-    let positions = ex.positions().await?;
     for symbol in &config.trading_pairs {
         let filters = ex.filters(symbol).await?;
-        // The owner's leverage on his own position is his: the bot sets its
-        // own when it enters (`manage_symbol`).
-        let foreign = positions
-            .iter()
-            .any(|p| &p.symbol == symbol && p.amount != 0.0 && !owned.is_owned(p));
-        if watch_only() {
-            // Watch mode touches nothing on the account, leverage included.
-        } else if foreign {
-            info!("{symbol}: leverage left as it is; the open position is not the bot's");
-        } else if let Err(e) = ex.set_leverage(symbol, settings.leverage).await {
-            warn!(
-                "{symbol}: could not set leverage to {}x: {e}",
-                settings.leverage
-            );
-        }
+        // Leverage is not touched here: the bot sets its own right before its
+        // own entry (`manage_symbol`), so a pair where the owner only has
+        // resting orders keeps the leverage he chose.
         let price = ex
             .klines(symbol, &config.signal_interval, 1)
             .await?
@@ -808,11 +794,31 @@ impl OwnPyramid {
         Some(Self {
             parts: parts.min(5),
             step_atr: num("PYRAMID_STEP_ATR").filter(|v| *v > 0.0).unwrap_or(0.5),
-            keep: num("PYRAMID_KEEP_PCT").unwrap_or(50.0).clamp(0.0, 95.0) / 100.0,
+            keep: Self::keep_from_env(),
             max_x: num("PYRAMID_MAX_X").filter(|v| *v > 0.0).unwrap_or(10.0),
         })
     }
+
+    /// `PYRAMID_KEEP_PCT` as a share, read whether or not adds are on: a stop
+    /// still pending after an add is placed with it either way.
+    fn keep_from_env() -> f64 {
+        std::env::var("PYRAMID_KEEP_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(50.0)
+            .clamp(0.0, 95.0)
+            / 100.0
+    }
 }
+
+/// How far the entry price of the position may differ from the one on its
+/// scaling line, as a share of it. The line holds the entry exactly as the
+/// exchange gave it (an f64 printed with `{}` reads back to the same value),
+/// or after an add the average of the fill; an unchanged position differs by
+/// rounding only (1e-8 or so), so 0.05 % leaves a wide margin and still
+/// separates another trade at nearly the same price.
+const OWN_ENTRY_TOLERANCE: f64 = 0.0005;
 
 /// One owned position being scaled: the first fill and what the adds are
 /// measured from, and the position it describes (`held` at average `entry`),
@@ -1067,6 +1073,110 @@ async fn own_pending_stop<E: FuturesExchange>(
     }
 }
 
+/// What `own_line_current` found.
+enum OwnLine {
+    /// No line, or it was dropped: the position is not the one it describes.
+    Absent,
+    /// The line was brought up to date with a fill it did not know of and its
+    /// stop placed; nothing more is done to the position in this cycle.
+    Synced,
+    /// The line describes this very position: file, all lines, index.
+    Current(std::path::PathBuf, Vec<OwnLeg>, usize),
+}
+
+/// The scaling line of `pos`, when it describes this very position. Only a
+/// rate limit or a position left without a stop is an error. Never places an
+/// add.
+async fn own_line_current<E: FuturesExchange>(
+    ex: &E,
+    filters: &SymbolFilters,
+    pos: &FuturesPosition,
+    keep: f64,
+    notifier: &Notifier,
+    owned: &mut Owned,
+) -> Result<OwnLine, String> {
+    let symbol = pos.symbol.as_str();
+    let short = pos.is_short();
+    let file = crate::risk::state_dir_from_env().join(OWN_PYRAMID_FILE);
+    let mut legs = own_pyramid_load(&file);
+    let Some(i) = legs
+        .iter()
+        .position(|l| l.symbol == symbol && l.short == short)
+    else {
+        return Ok(OwnLine::Absent);
+    };
+    let mark = pos.mark_price;
+    let held = pos.amount.abs();
+    let tol = filters.step_size / 2.0;
+    // The line must describe this very position.
+    if held > legs[i].held + tol {
+        // A fill the line does not know of (a crash after the order, or an
+        // errored order whose position read failed): take it as the fill.
+        if !owned.is_owned(pos) {
+            own_pyramid_forget(symbol);
+            return Ok(OwnLine::Absent);
+        }
+        let l = legs[i].clone();
+        legs[i].pending = own_stop_level(short, l.held, l.entry, mark, held, pos.entry_price, keep);
+        legs[i].held = held;
+        legs[i].entry = pos.entry_price;
+        if let Err(e) = own_pyramid_save(&file, &legs) {
+            warn!("{symbol}: scaling state not saved: {e}");
+        }
+        if let Err(e) = owned.mark(symbol, short, held) {
+            warn!("{symbol}: ownership record not updated: {e}");
+        }
+        info!("{symbol}: a fill the state did not know of is taken as the add");
+        own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?;
+        return Ok(OwnLine::Synced);
+    }
+    if held < legs[i].held - tol
+        || (pos.entry_price - legs[i].entry).abs() > OWN_ENTRY_TOLERANCE * legs[i].entry
+    {
+        info!("{symbol}: the position is not the one the scaling state describes; dropped");
+        own_pyramid_forget(symbol);
+        return Ok(OwnLine::Absent);
+    }
+    Ok(OwnLine::Current(file, legs, i))
+}
+
+/// A stop still pending after an add is retried every cycle, whatever else
+/// is switched off: paused, halted, locked, no candles, or `PYRAMID_PARTS`
+/// unset. Makes no add. Returns whether the line was only brought up to date
+/// with a fill it did not know of, which ends this cycle's scaling. Only a
+/// rate limit or a position left without a stop is an error; any other
+/// failure is a warning and the next cycle retries.
+async fn own_pending_retry<E: FuturesExchange>(
+    ex: &E,
+    filters: &SymbolFilters,
+    pos: &FuturesPosition,
+    notifier: &Notifier,
+    owned: &mut Owned,
+) -> Result<bool, String> {
+    let result: Result<bool, String> = async {
+        let keep = OwnPyramid::keep_from_env();
+        match own_line_current(ex, filters, pos, keep, notifier, owned).await? {
+            OwnLine::Absent => Ok(false),
+            OwnLine::Synced => Ok(true),
+            OwnLine::Current(file, mut legs, i) => {
+                if legs[i].pending > 0.0 && owned.is_owned(pos) {
+                    own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?;
+                }
+                Ok(false)
+            }
+        }
+    }
+    .await;
+    match result {
+        Err(e) if e.contains(NO_STOP) || is_rate_limited(&e) => Err(e),
+        Err(e) => {
+            warn!("{}: pending stop not retried: {e}", pos.symbol);
+            Ok(false)
+        }
+        Ok(synced) => Ok(synced),
+    }
+}
+
 /// One add to an owned winner when the mark has moved a further step. Only a
 /// rate limit or a position left without a stop is an error.
 async fn own_pyramid_add<E: FuturesExchange>(
@@ -1079,53 +1189,14 @@ async fn own_pyramid_add<E: FuturesExchange>(
 ) -> Result<(), String> {
     let symbol = pos.symbol.as_str();
     let short = pos.is_short();
-    let file = crate::risk::state_dir_from_env().join(OWN_PYRAMID_FILE);
-    let mut legs = own_pyramid_load(&file);
-    let Some(i) = legs
-        .iter()
-        .position(|l| l.symbol == symbol && l.short == short)
-    else {
-        return Ok(());
-    };
     let mark = pos.mark_price;
     let held = pos.amount.abs();
     let tol = filters.step_size / 2.0;
-    // The line must describe this very position.
-    if held > legs[i].held + tol {
-        // A fill the line does not know of (a crash after the order, or an
-        // errored order whose position read failed): take it as the fill.
-        if !owned.is_owned(pos) {
-            own_pyramid_forget(symbol);
-            return Ok(());
-        }
-        let l = legs[i].clone();
-        legs[i].pending = own_stop_level(
-            short,
-            l.held,
-            l.entry,
-            mark,
-            held,
-            pos.entry_price,
-            rule.keep,
-        );
-        legs[i].held = held;
-        legs[i].entry = pos.entry_price;
-        if let Err(e) = own_pyramid_save(&file, &legs) {
-            warn!("{symbol}: scaling state not saved: {e}");
-        }
-        if let Err(e) = owned.mark(symbol, short, held) {
-            warn!("{symbol}: ownership record not updated: {e}");
-        }
-        info!("{symbol}: a fill the state did not know of is taken as the add");
-        own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?;
+    let OwnLine::Current(file, mut legs, i) =
+        own_line_current(ex, filters, pos, rule.keep, notifier, owned).await?
+    else {
         return Ok(());
-    }
-    if held < legs[i].held - tol || (pos.entry_price - legs[i].entry).abs() > 0.005 * legs[i].entry
-    {
-        info!("{symbol}: the position is not the one the scaling state describes; dropped");
-        own_pyramid_forget(symbol);
-        return Ok(());
-    }
+    };
     // A stop still to be tightened comes before anything new.
     if legs[i].pending > 0.0
         && !own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?
@@ -1374,6 +1445,8 @@ async fn manage_symbol<E: FuturesExchange>(
             &RETRY_DELAYS,
         )
         .await?;
+        // A stop still pending after an add is retried whatever else is off.
+        let synced = own_pending_retry(ex, &filters, pos, notifier, owned).await?;
         // Before the break-even rule: once that has moved the stop, the
         // original risk can no longer be read from it. A trailing stop takes
         // the target's place, so none is put back then.
@@ -1459,7 +1532,7 @@ async fn manage_symbol<E: FuturesExchange>(
         }
         // Scale into the bot's own winner (PYRAMID_PARTS, off by default). The
         // position already has its slot, so only the pause and the halt block it.
-        if let (true, Some(rule)) = (adds_allowed, OwnPyramid::from_env()) {
+        if let (true, false, Some(rule)) = (adds_allowed, synced, OwnPyramid::from_env()) {
             let locked = lock_done(&crate::risk::state_dir_from_env().join(LOCK_FILE), pos);
             if !locked {
                 match own_pyramid_add(ex, &filters, pos, &rule, notifier, owned).await {
@@ -5181,15 +5254,13 @@ mod tests {
             base_url: String::new(),
             leverage: 3,
         };
-        let err = startup(&ex, &config, &settings, &Owned::default())
-            .await
-            .unwrap_err();
+        let err = startup(&ex, &config, &settings).await.unwrap_err();
         assert!(err.contains("hedge mode"), "{err}");
         assert!(ex.log().is_empty(), "nothing set on a refused account");
     }
 
     #[tokio::test]
-    async fn startup_sets_leverage_and_flags_pairs_too_big_to_trade() {
+    async fn startup_flags_pairs_too_big_to_trade_and_touches_no_leverage() {
         let ex = Fake::default();
         let mut config = test_config();
         config.trading_pairs = vec!["ETHUSDC".into()];
@@ -5197,11 +5268,9 @@ mod tests {
             base_url: String::new(),
             leverage: 3,
         };
-        let (equity, report) = startup(&ex, &config, &settings, &Owned::default())
-            .await
-            .unwrap();
+        let (equity, report) = startup(&ex, &config, &settings).await.unwrap();
         assert_eq!(equity, 100.0);
-        assert_eq!(ex.log(), vec!["leverage ETHUSDC 3", "klines ETHUSDC"]);
+        assert_eq!(ex.log(), vec!["klines ETHUSDC"]);
         assert!(
             report.contains("*ETHUSDC*: smallest order `20.00`"),
             "{report}"
@@ -5215,9 +5284,7 @@ mod tests {
         let mut tiny = test_config();
         tiny.trading_pairs = vec!["ETHUSDC".into()];
         // 0.95 x 1 x 100 = 95 can hold a 20 order; it trades.
-        let (_, report) = startup(&poor, &tiny, &settings, &Owned::default())
-            .await
-            .unwrap();
+        let (_, report) = startup(&poor, &tiny, &settings).await.unwrap();
         assert!(!report.contains("will not trade"), "{report}");
     }
 
@@ -7640,7 +7707,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn startup_leaves_the_leverage_of_the_owners_position_alone() {
+    async fn startup_makes_no_leverage_call_on_any_pair() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("WATCH_ONLY");
         let ex = Fake::default();
@@ -7649,29 +7716,20 @@ mod tests {
             held.push(foreign_position("ETHUSDC", 0.5, 2_000.0)); // the owner's
             held.push(foreign_position("BTCUSDC", -0.1, 2_000.0)); // the bot's
         }
-        let mut owned = Owned::default();
-        owned.mark("BTCUSDC", true, 1.0).unwrap();
+        // SOLUSDC is flat, maybe with only resting orders of the owner's.
         let mut config = test_config();
         pairs(&mut config, &["ETHUSDC", "BTCUSDC", "SOLUSDC"]);
         let settings = FuturesSettings {
             base_url: String::new(),
             leverage: 3,
         };
-        startup(&ex, &config, &settings, &owned).await.unwrap();
+        startup(&ex, &config, &settings).await.unwrap();
         let log = ex.log();
-        assert!(!log.iter().any(|c| c == "leverage ETHUSDC 3"), "{log:?}");
-        assert!(log.iter().any(|c| c == "leverage BTCUSDC 3"), "{log:?}");
-        assert!(log.iter().any(|c| c == "leverage SOLUSDC 3"), "{log:?}");
-        // The same position on the other side than recorded is not the bot's.
-        let mut flipped = Owned::default();
-        flipped.mark("BTCUSDC", false, 1.0).unwrap();
-        let ex = Fake::default();
-        ex.positions
-            .lock()
-            .unwrap()
-            .push(foreign_position("BTCUSDC", -0.1, 2_000.0));
-        startup(&ex, &config, &settings, &flipped).await.unwrap();
-        assert!(!ex.log().iter().any(|c| c == "leverage BTCUSDC 3"));
+        assert!(
+            !log.iter().any(|c| c.starts_with("leverage")),
+            "startup must not change leverage: {log:?}"
+        );
+        assert_eq!(count(&ex, "klines"), 3, "the rest of startup still runs");
     }
 
     #[tokio::test]
@@ -8837,6 +8895,149 @@ mod tests {
         assert_eq!(markets(&ex).len(), 1, "no second add: {:?}", ex.log());
         own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
         assert_eq!(count(&ex, "cancel"), 2, "no third attempt: {:?}", ex.log());
+    }
+
+    /// The short after an add whose stop could not be placed: 0.202 held at
+    /// 1974.752, the line pending at 1962.37, the old stop still at 2100.
+    fn own_pending_setup(dir: &std::path::Path) -> (Fake, Owned) {
+        let (ex, mut owned) = own_setup(true, 1_950.0, dir);
+        {
+            let mut held = ex.positions.lock().unwrap();
+            held[0].amount = -0.202;
+            held[0].entry_price = 1_974.752;
+            held[0].mark_price = 1_950.0;
+        }
+        owned.mark("ETHUSDC", true, 0.202).unwrap();
+        let mut legs = own_legs(dir);
+        legs[0].adds = 1;
+        legs[0].held = 0.202;
+        legs[0].entry = 1_974.752;
+        legs[0].pending = 1_962.37;
+        own_pyramid_save(&dir.join(OWN_PYRAMID_FILE), &legs).unwrap();
+        (ex, owned)
+    }
+
+    /// The pending stop is placed and cleared, and nothing was bought.
+    fn assert_pending_placed(ex: &Fake, dir: &std::path::Path, what: &str) {
+        let stops = stop_prices(ex);
+        assert_eq!(stops.len(), 1, "{what}: {stops:?}");
+        assert!((stops[0] - 1_962.37).abs() < 0.02, "{what}: {stops:?}");
+        assert_eq!(own_legs(dir)[0].pending, 0.0, "{what}");
+        assert!(markets(ex).is_empty(), "{what}: no add: {:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_pending_stop_is_retried_whatever_switches_adds_off() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = quiet();
+        // Paused.
+        let dir = state_dir("own-retry-paused");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_pending_setup(&dir);
+        std::env::set_var("PAUSE_ENTRIES", "true");
+        own_cycle(&ex, &mut owned, false, 4).await;
+        std::env::remove_var("PAUSE_ENTRIES");
+        assert_pending_placed(&ex, &dir, "paused");
+        // Halted.
+        let dir = state_dir("own-retry-halted");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_pending_setup(&dir);
+        own_cycle(&ex, &mut owned, true, 4).await;
+        assert_pending_placed(&ex, &dir, "halted");
+        // The lock has sold part of it.
+        let dir = state_dir("own-retry-locked");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_pending_setup(&dir);
+        let pos = ex.positions.lock().unwrap()[0].clone();
+        mark_locked(&dir.join(LOCK_FILE), &pos);
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_pending_placed(&ex, &dir, "locked");
+        // No candles.
+        let dir = state_dir("own-retry-blind");
+        std::env::set_var("STATE_DIR", &dir);
+        let (mut ex, mut owned) = own_pending_setup(&dir);
+        ex.klines_error = Some("down".into());
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_pending_placed(&ex, &dir, "no candles");
+        // PYRAMID_PARTS unset: the feature is off, the pending stop is not.
+        let dir = state_dir("own-retry-off");
+        std::env::set_var("STATE_DIR", &dir);
+        std::env::remove_var("PYRAMID_PARTS");
+        let (ex, mut owned) = own_pending_setup(&dir);
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_pending_placed(&ex, &dir, "parts unset");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_pending_retry_places_the_stop_but_never_adds() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-retry-noadd");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_pending_setup(&dir);
+        // Far enough that a second add is due, but adds are off.
+        own_pass(&ex, &mut owned, &quiet(), 1_800.0, false)
+            .await
+            .unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        assert_eq!(own_legs(&dir)[0].pending, 0.0);
+        // A failing stop is a warning, kept for the next cycle.
+        let dir = state_dir("own-retry-fail");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_pending_setup(&dir);
+        *ex.reject_stop_once.lock().unwrap() = (1_962.37, 4);
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, false)
+            .await
+            .unwrap();
+        assert_eq!(own_legs(&dir)[0].pending, 1_962.37);
+        assert_eq!(stop_prices(&ex), vec![2_100.0]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_pending_retry_leaves_a_position_the_line_does_not_describe() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = quiet();
+        for (name, amount, entry) in [
+            ("own-retry-smaller", -0.15, 1_974.752),
+            ("own-retry-price", -0.202, 1_900.0),
+        ] {
+            let dir = state_dir(name);
+            let _vars = OwnEnv::new(&dir, &[]);
+            let (ex, mut owned) = own_pending_setup(&dir);
+            {
+                let mut held = ex.positions.lock().unwrap();
+                held[0].amount = amount;
+                held[0].entry_price = entry;
+            }
+            own_pass(&ex, &mut owned, &n, 1_950.0, false).await.unwrap();
+            assert_eq!(stop_prices(&ex), vec![2_100.0], "{name}");
+            assert!(!ex.log().iter().any(|c| c.starts_with("cancel")), "{name}");
+            assert!(own_legs(&dir).is_empty(), "{name}: the line is dropped");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_entry_on_the_line_may_differ_by_five_hundredths_of_a_percent() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = quiet();
+        // 0.04 %: still this position. 0.06 %: another trade.
+        for (name, entry, kept) in [
+            ("own-tol-in", 2_000.0 * 1.0004, true),
+            ("own-tol-out", 2_000.0 * 1.0006, false),
+            ("own-tol-low-in", 2_000.0 * 0.9996, true),
+            ("own-tol-low-out", 2_000.0 * 0.9994, false),
+        ] {
+            let dir = state_dir(name);
+            let _vars = OwnEnv::new(&dir, &[]);
+            let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+            ex.positions.lock().unwrap()[0].entry_price = entry;
+            own_pass(&ex, &mut owned, &n, 1_990.0, true).await.unwrap();
+            assert_eq!(own_legs(&dir).len(), usize::from(kept), "{name}");
+        }
     }
 
     #[tokio::test]
