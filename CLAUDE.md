@@ -66,8 +66,12 @@ opened on the same pair and side within one poll after the bot's position closed
 bot's. First deployed on a flat account, so nothing needed migrating; a position without a record is
 always treated as the owner's.
 `WATCH_ONLY=false` and `PAUSE_ENTRIES=false` (owner, 2026-12-10, «test og trade i vei»: the bot trades its own signals again; his manual trades had taken futures from ~950 to 66). Watch mode, `WATCH_ONLY=true` (owner, 2026-12-07 to 12-10): the bot only watches; on Telegram it sends the status of his own open positions (every `WATCH_STATUS_MIN`=60 minutes, on events: opened, closed, SL/TP changed, a 1 % move, on open/close, and a warning within 1 % of SL or 2 % of liquidation), signal alerts only with `WATCH_SIGNALS=true` (owner did not want them); its one write is his stop, tightening only: to the entry at `WATCH_BE_PCT`=3 % in his favour and from `WATCH_KEEP_FROM_PCT`=6 % keeping `WATCH_KEEP_PCT`=50 % of the gain (owner, 2026-12-07); and it scales into his winners: each further `WATCH_PYRAMID_STEP_PCT`=4 % his way it adds `WATCH_PYRAMID_SHARE`=0.75 (owner chose 75 %) of the most that keeps liquidation `WATCH_PYRAMID_LIQ_PCT`=5 % away, at most `WATCH_PYRAMID_MAX`=4 times (owner, 2026-12-07; 5 % and 3 before), adding only once the price has bounced `WATCH_PYRAMID_RETRACE_PCT`=1.5 % off the new extreme (owner, 2026-12-08), moving the stop so it keeps half of the gain made before the add (state in `pyramid-state.txt`); it opens no new trade, closes nothing, leaves his TP alone and skips leverage, wallet moves and risk, so his manual trades are safe. Set false (and `PAUSE_ENTRIES=false`) to trade again. `PAUSE_ENTRIES=true` (owner, 2026-12-07 morning, when the bot had stopped out his manual trade; false earlier 2026-12-07; true 2026-12-06 to 12-07; false 2026-12-05 morning to 12-06, true 2026-12-04 night to 12-05; `true` stops new positions, open ones are still managed).
-**Scaling into the bot's own winners (owner, 2026-12-14: «10x kontoen … når botten først treffer vil jeg kapitalisere
-så mye som mulig»):** `PYRAMID_PARTS=3`, `PYRAMID_STEP_ATR=0.5`, `PYRAMID_KEEP_PCT=50`, `PYRAMID_MAX_X=10`. The entry is
+**Scaling into the bot's own winners: OFF since 2026-12-14 evening (`PYRAMID_PARTS=1`).** Built that day for the
+owner's «10x kontoen … når botten først treffer vil jeg kapitalisere så mye som mulig» and live for about three hours
+without a trade; turned off by Gamma because the lab numbers behind it came from 4h bars and do not hold when the
+price path is replayed on 5-minute candles (see «Stop cadence» under «What the lab showed»): the adds then lose. The
+owner was told and can turn it back on (`PYRAMID_PARTS=3`). How it works when on, with `PYRAMID_STEP_ATR=0.5`,
+`PYRAMID_KEEP_PCT=50`, `PYRAMID_MAX_X=10`: the entry is
 as before (about 3x the account at 30 % risk); each further half daily ATR (the ATR at entry) beyond the first fill the
 bot adds an equal notional part, three parts in all (about 9-10x, capped at 10x the equity per position, nothing caps
 the total across positions), and on every add the stop moves so that half of the gain made before the add is kept
@@ -186,14 +190,16 @@ included):**
   Toward 1000 at 30 % risk and three slots: 37-38 % within 12 months against
   27 %, ruin 50-51 % against 47 % (24 months: 43-44 % and 55-56 % against 37 %
   and 57 %); in the 2023-26 months alone no gain.
-  The result leans on what happens inside the add's 4h bar (replayed hour by
-  hour it holds; if every add were stopped at once it would lose).
+  The result leans on what happens inside the add's 4h bar, and it did not
+  survive: all of this is the lab on 4h bars, where the add's stop acts from
+  the next bar. See «Stop cadence» below; the adds were turned off the same
+  evening.
 - Initial stop width (2026-12-14, same lab, seven pairs; k x the daily ATR,
   R in units of each variant's own risk): a tighter stop raises the edge per
   unit of risk (avg +0.14 R at k=1.5, +0.21 at 1.0, +0.24 at 0.5; PF 1.68,
   1.73, 1.48) but ends far more trades at the full stop (8 %, 22 %, 45 %) and
   loses the account more often in every cell tested. Toward 1000 within 12
-  months at 30 % risk, three slots, with the adds (goal % / ruin %): k=1.5
+  months at 30 % risk, three slots, on 4h bars, with the adds (goal % / ruin %): k=1.5
   38/50, k=1.0 (first position 5x the account) 25/72, k=0.75 18/81, k=0.5
   (9.5x, the margin cap at 30x and three slots) 6/94; without adds 27/47,
   26/65, 20/77, 11/88. Less risk on a tighter stop (the same position size)
@@ -201,19 +207,29 @@ included):**
   lowest ruin (22/34 at 30 %, no adds) and the lowest R. 0.25 % extra
   slippage on stop exits takes the live setting from 44/55 to 30/69 at 24
   months. Own bootstrap reproduced the cells within 4 points.
-- Risk level with the adds on (same study): 20 % risk gives the same chance
-  of 1000 within 12 months as 30 % (37 against 38 %) with 28 against 50 %
-  ruin, and 56/35 against 44/55 at 24 months. The owner chose 30 % on
-  2026-12-14 before the adds existed and has been told.
-- Stop timing (same study, `LAB_STOP_HOURLY`: break-even, keep, trail and
-  the adds with their stops run on 1h candles instead of closed 4h bars; the
-  live bot moves stops every 5 minutes, which is not tested): without adds
-  +83 R against +92 and the same account odds (27/50 against 27/47 at 12
-  months, 30 % risk); with the adds +113 R against +158 and 28/59 against
-  38/50 (20 % risk: 25/30 against 37/28). With fast stop moves the adds add R
-  but no longer improve the account odds. Next test: stops moved only on
-  closed 4h candles (path replayed hourly) against 5-minute moves, and the
-  late entries the live bot used to take.
+- Risk level (stop study, 4h bars, no adds): 20 % risk reaches 1000 within
+  12 months in 22 % of the paths and loses the account in 21 %, 30 % risk 27
+  and 47 %; within 24 months 46/30 against 37/57. 30 % is ahead only inside
+  the first year, at twice the ruin. The owner chose 30 % on 2026-12-14
+  knowing that.
+- Stop cadence (2026-12-14 evening, same lab with the price path inside each
+  4h bar replayed on 1h and 5m candles: `LAB_STOP_INTERVAL`, `LAB_RATCHET`,
+  `LAB_ADD_STOP`; goal % / ruin % toward 1000 at 30 % risk, three slots,
+  within 12 and 24 months). Base rules: moving break-even, keep and trail on
+  every 5-minute candle, as the live bot does, gives +81 R, PF 1.60, 25/51
+  and 34/62; moving them once per closed 4h candle gives +92 R, PF 1.68,
+  27/48 and 37/57 (the 5m replay with moves at the 4h close makes exactly
+  the 4h-bar trades, so the 4h result is real for the base rules). Scaling
+  into winners does not survive: with the add's stop acting at once, as
+  live did, it sits under 1 % from the price, 60 % of the adds are stopped
+  within the hour, and the total is +70 R, PF 1.43, 19/66 and 23/75, worse
+  than no adds at the same cadence; with the add's stop held to the 4h
+  close +123 R but 29/60 and 34/65, still no better than no adds (at 20 %
+  risk 29/33 against 22/21 within 12 months, 46/43 against 46/30 within 24).
+  So the adds are off, and the next code change moves the stops once per
+  closed 4h candle. Own bootstrap reproduced the cells within 4 points. Not
+  modelled: the poll's mark instead of candle extremes, the 0.1 ATR trail
+  step, fills at the poll's mark. Report: `cadence_report.md`.
 - Lab use: USDC perpetuals start in 2024, so older windows need the USDT
   symbols; at `LEVERAGE` above about 5 the lab refuses most breakout entries
   (isolated liquidation inside the stop), so run it at 2 with
