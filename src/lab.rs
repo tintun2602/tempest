@@ -176,6 +176,9 @@ struct LabTrade {
     first_entry: f64,
     adds: u32,
     refused: u32,
+    /// Notional still open at the exit, as a share of equity (research output,
+    /// `LAB_TRADES_HELD=1`).
+    held: f64,
     /// Net return on account equity, after fees, slippage and funding.
     ret: f64,
     out_of_sample: bool,
@@ -328,7 +331,8 @@ fn open_trades_csv() -> Option<std::io::BufWriter<std::fs::File>> {
             let mut w = std::io::BufWriter::new(f);
             let _ = writeln!(
                 w,
-                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop,exit_price,peak_gain,first_entry,adds,refused"
+                "symbol,strategy,side,entry_time_ms,exit_time_ms,ret,out_of_sample,reason,entry_price,initial_stop,exit_price,peak_gain,first_entry,adds,refused{}",
+                if trades_held() { ",held" } else { "" }
             );
             Some(w)
         }
@@ -361,11 +365,17 @@ fn write_adds_csv(path: &str, symbol: &str, rows: &[AddRow]) {
     }
 }
 
+/// Research: `LAB_TRADES_HELD=1` adds the `held` column to `LAB_TRADES_CSV`.
+fn trades_held() -> bool {
+    std::env::var("LAB_TRADES_HELD").is_ok_and(|v| v.trim() == "1")
+}
+
 fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrade]) {
+    let held = trades_held();
     for t in trades {
         let _ = writeln!(
             w,
-            "{symbol},{},{},{},{},{:e},{},{},{},{},{},{},{},{},{}",
+            "{symbol},{},{},{},{},{:e},{},{},{},{},{},{},{},{},{}{}",
             t.strategy.name(),
             if t.short { "short" } else { "long" },
             t.entry_time,
@@ -379,7 +389,8 @@ fn write_trades_csv(w: &mut impl std::io::Write, symbol: &str, trades: &[LabTrad
             t.peak_gain,
             t.first_entry,
             t.adds,
-            t.refused
+            t.refused,
+            if held { format!(",{:e}", t.held) } else { String::new() }
         );
     }
     let _ = w.flush();
@@ -521,6 +532,7 @@ fn simulate(
     // open until its stop (or the end of the window) instead of closing it on
     // the strategy's own exit signal.
     let no_signal_exit = std::env::var("LAB_NO_SIGNAL_EXIT").is_ok_and(|v| v.trim() == "1");
+    let stop_hourly = std::env::var("LAB_STOP_HOURLY").is_ok_and(|v| v.trim() == "1");
 
     for j in 0..signal.len() {
         let bar = &signal[j];
@@ -531,87 +543,102 @@ fn simulate(
         // Exits on resting levels first, against this bar's range, for
         // positions opened on an earlier bar. A bar that touches both resolves
         // as the stop; a bar that opens through the stop fills at its open.
-        for (k, slot) in open.iter_mut().enumerate() {
-            let Some(pos) = slot.as_mut() else { continue };
-            // A stop touched in the same bar wins, as everywhere in the lab.
-            let stopped = if pos.short {
-                bar.high >= effective_stop(pos, params)
+        // Research: `LAB_STOP_HOURLY=1` manages stops, partials and adds on the
+        // 1h candles inside this signal bar instead of on the bar itself (entries,
+        // signal exits, the lock and funding stay on the signal bar).
+        let subs: Vec<&Candle> = {
+            let hours = if stop_hourly {
+                let lo = feed.hour.partition_point(|h| h.open_time < bar.open_time);
+                let hi = feed.hour.partition_point(|h| h.close_time <= bar.close_time);
+                feed.hour.get(lo..hi.max(lo)).unwrap_or(&[])
             } else {
-                bar.low <= effective_stop(pos, params)
+                &[]
             };
-            if !stopped {
-                take_partial(pos, bar, params, venue, costs);
-            }
-            if let Some((price, resting)) = exit_on_bar(pos, bar, params, costs) {
-                let (price, resting) = venue_fill(pos, price, resting, venue, costs);
-                let mut t = close(kinds[k], pos, price, resting, bar, split_time, costs);
-                t.reason = if resting { "target" } else { "stop" };
-                trades.push(t);
-                *slot = None;
-            } else {
-                // Ratchet after the exit test, never before it.
-                if pos.short {
-                    pos.extreme = pos.extreme.min(bar.low);
+            if hours.is_empty() { vec![bar] } else { hours.iter().collect() }
+        };
+        for (k, slot) in open.iter_mut().enumerate() {
+            for bar in subs.iter().copied() {
+                let Some(pos) = slot.as_mut() else { break };
+                // A stop touched in the same bar wins, as everywhere in the lab.
+                let stopped = if pos.short {
+                    bar.high >= effective_stop(pos, params)
                 } else {
-                    pos.extreme = pos.extreme.max(bar.high);
+                    bar.low <= effective_stop(pos, params)
+                };
+                if !stopped {
+                    take_partial(pos, bar, params, venue, costs);
                 }
-                if params.breakeven_reached(pos.short, pos.entry_price, pos.extreme, venue.leverage)
-                {
-                    pos.stop = if pos.short {
-                        pos.stop.min(pos.entry_price)
+                if let Some((price, resting)) = exit_on_bar(pos, bar, params, costs) {
+                    let (price, resting) = venue_fill(pos, price, resting, venue, costs);
+                    let mut t = close(kinds[k], pos, price, resting, bar, split_time, costs);
+                    t.reason = if resting { "target" } else { "stop" };
+                    trades.push(t);
+                    *slot = None;
+                } else {
+                    // Ratchet after the exit test, never before it.
+                    if pos.short {
+                        pos.extreme = pos.extreme.min(bar.low);
                     } else {
-                        pos.stop.max(pos.entry_price)
-                    };
-                }
-                ratchet_ladder(pos);
-                if let Some(info) = add_to_winner(pos, bar, costs, params) {
-                    log_add(kinds[k].name(), pos, info);
-                    // Research: `LAB_PYRAMID_SAMEBAR` lets the add's new stop act
-                    // inside the bar that made the add (the live bot watches the
-                    // mark every few minutes).
-                    let sb = pyramid_samebar();
-                    if sb > 0 {
-                        let stop = effective_stop(pos, params);
-                        // 1: the bar's extreme counts (upper bound on how often it
-                        // hits); 2: only a close beyond the stop counts (the stop
-                        // certainly hit; lower bound); 3: replay the bar's hourly
-                        // candles after the one that made the add.
-                        let mut fill_at = None;
-                        if sb == 3 {
-                            let hours: Vec<&Candle> = feed
-                                .hour
-                                .iter()
-                                .filter(|h| h.open_time >= bar.open_time && h.close_time <= bar.close_time)
-                                .collect();
-                            let first = hours.iter().position(|h| {
-                                if pos.short { h.low <= info.level } else { h.high >= info.level }
-                            });
-                            if let Some(i0) = first {
-                                for (i, h) in hours.iter().enumerate().skip(i0) {
-                                    let beyond = |x: f64| if pos.short { x >= stop } else { x <= stop };
-                                    let hit = if i == i0 { beyond(h.close) } else if pos.short { h.high >= stop } else { h.low <= stop };
-                                    if hit {
-                                        fill_at = Some(if pos.short { stop.max(if i == i0 { 0.0 } else { h.open }) } else { stop.min(if i == i0 { f64::MAX } else { h.open }) });
-                                        break;
+                        pos.extreme = pos.extreme.max(bar.high);
+                    }
+                    if params.breakeven_reached(pos.short, pos.entry_price, pos.extreme, venue.leverage)
+                    {
+                        pos.stop = if pos.short {
+                            pos.stop.min(pos.entry_price)
+                        } else {
+                            pos.stop.max(pos.entry_price)
+                        };
+                    }
+                    ratchet_ladder(pos);
+                    if let Some(info) = add_to_winner(pos, bar, costs, params) {
+                        log_add(kinds[k].name(), pos, info);
+                        // Research: `LAB_PYRAMID_SAMEBAR` lets the add's new stop act
+                        // inside the bar that made the add (the live bot watches the
+                        // mark every few minutes).
+                        let sb = pyramid_samebar();
+                        if sb > 0 {
+                            let stop = effective_stop(pos, params);
+                            // 1: the bar's extreme counts (upper bound on how often it
+                            // hits); 2: only a close beyond the stop counts (the stop
+                            // certainly hit; lower bound); 3: replay the bar's hourly
+                            // candles after the one that made the add.
+                            let mut fill_at = None;
+                            if sb == 3 {
+                                let hours: Vec<&Candle> = feed
+                                    .hour
+                                    .iter()
+                                    .filter(|h| h.open_time >= bar.open_time && h.close_time <= bar.close_time)
+                                    .collect();
+                                let first = hours.iter().position(|h| {
+                                    if pos.short { h.low <= info.level } else { h.high >= info.level }
+                                });
+                                if let Some(i0) = first {
+                                    for (i, h) in hours.iter().enumerate().skip(i0) {
+                                        let beyond = |x: f64| if pos.short { x >= stop } else { x <= stop };
+                                        let hit = if i == i0 { beyond(h.close) } else if pos.short { h.high >= stop } else { h.low <= stop };
+                                        if hit {
+                                            fill_at = Some(if pos.short { stop.max(if i == i0 { 0.0 } else { h.open }) } else { stop.min(if i == i0 { f64::MAX } else { h.open }) });
+                                            break;
+                                        }
                                     }
                                 }
+                            } else {
+                                let probe = match (sb, pos.short) {
+                                    (2, _) => bar.close,
+                                    (_, false) => bar.low,
+                                    (_, true) => bar.high,
+                                };
+                                if if pos.short { probe >= stop } else { probe <= stop } {
+                                    fill_at = Some(stop);
+                                }
                             }
-                        } else {
-                            let probe = match (sb, pos.short) {
-                                (2, _) => bar.close,
-                                (_, false) => bar.low,
-                                (_, true) => bar.high,
-                            };
-                            if if pos.short { probe >= stop } else { probe <= stop } {
-                                fill_at = Some(stop);
+                            if let Some(px) = fill_at {
+                                let fill = if pos.short { costs.buy_fill(px) } else { costs.sell_fill(px) };
+                                let mut t = close(kinds[k], pos, fill, false, bar, split_time, costs);
+                                t.reason = "stop";
+                                trades.push(t);
+                                *slot = None;
                             }
-                        }
-                        if let Some(px) = fill_at {
-                            let fill = if pos.short { costs.buy_fill(px) } else { costs.sell_fill(px) };
-                            let mut t = close(kinds[k], pos, fill, false, bar, split_time, costs);
-                            t.reason = "stop";
-                            trades.push(t);
-                            *slot = None;
                         }
                     }
                 }
@@ -881,6 +908,29 @@ fn pyramid_liq() -> Option<(f64, f64)> {
     Some((f.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
+/// An add smaller than this share of a part is skipped (live: below the
+/// smallest order), `LAB_PYRAMID_MAXX`.
+const MAXX_MIN_ADD: f64 = 0.10;
+
+/// Research: `LAB_PYRAMID_MAXX=f:X:C`. The first fill is `m1 = min(f / stop_pct,
+/// C)` times the account (stop_pct = the initial stop's distance over the
+/// entry price, C = the per-slot margin cap), and an add is cut so that the
+/// whole position never exceeds `X` times the equity (entry equity plus the
+/// position's unrealised gain at the add price): the add is
+/// `clamp(X x equity / m1 - parts held, 0, 1)` of a part, and below
+/// `MAXX_MIN_ADD` of a part it is skipped and uses up its step (counted in
+/// `refused`). The liquidation check of `LAB_PYRAMID_LIQ` then uses the same
+/// capped scale. Unset: as before.
+fn pyramid_maxx() -> Option<(f64, f64, f64)> {
+    let v = std::env::var("LAB_PYRAMID_MAXX").ok()?;
+    let mut it = v.split(':').map(|p| p.trim().parse::<f64>().ok());
+    let (f, x, c) = (it.next()??, it.next()??, it.next()??);
+    if it.next().is_some() || ![f, x, c].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    Some((f, x, c))
+}
+
 /// Research: share of the pre-add gain S1 keeps (`LAB_PYRAMID_KEEP`, default 0.5).
 fn pyramid_keep() -> f64 {
     std::env::var("LAB_PYRAMID_KEEP")
@@ -932,8 +982,31 @@ fn add_to_winner(
         return None;
     }
     let price = if pos.short { costs.sell_fill(level) } else { costs.buy_fill(level) };
+    // Research: `LAB_PYRAMID_MAXX=f:X:C` (see `pyramid_maxx`): live-equivalent
+    // size caps. `maxx_scale` turns lab notional into account multiples.
+    let mut frac = 1.0;
+    let mut maxx_scale = None;
+    if let Some((f, x, c)) = pyramid_maxx() {
+        let first_part = pos.full_notional / f64::from(n);
+        let sp = (pos.first_entry - pos.initial_stop).abs() / pos.first_entry;
+        if !(first_part > 0.0 && sp > 0.0 && sp.is_finite()) {
+            return None;
+        }
+        let m1 = (f / sp).min(c);
+        let parts_held = pos.notional / first_part;
+        let dir = if pos.short { -1.0 } else { 1.0 };
+        let equity = 1.0 + dir * parts_held * m1 * (level / pos.entry_price - 1.0);
+        let held_at_mark = parts_held * level / pos.entry_price;
+        frac = (x * equity / m1 - held_at_mark).clamp(0.0, 1.0);
+        if frac < MAXX_MIN_ADD {
+            // Too small to be worth an order: the step is used up, as live.
+            pos.refused += 1;
+            return None;
+        }
+        maxx_scale = Some(m1 / first_part);
+    }
     let backup = *pos;
-    let part = pos.full_notional / f64::from(n);
+    let part = pos.full_notional / f64::from(n) * frac;
     let notional_before = pos.notional;
     let entry_before = pos.entry_price;
     let qty_before = pos.notional / pos.entry_price;
@@ -965,7 +1038,7 @@ fn add_to_winner(
         _ => {}
     }
     if let Some((f, div)) = pyramid_liq() {
-        let scale = 100.0 * f * f64::from(n);
+        let scale = maxx_scale.unwrap_or(100.0 * f * f64::from(n));
         let dir = if pos.short { -1.0 } else { 1.0 };
         let equity = (1.0 + dir * notional_before * scale * (level / entry_before - 1.0)) / div;
         let qty_live = pos.notional * scale / pos.entry_price;
@@ -1281,6 +1354,7 @@ fn close(
         first_entry: pos.first_entry,
         adds: pos.adds,
         refused: pos.refused,
+        held: pos.notional,
         ret: gross - fees - pos.funding + pos.realized,
         out_of_sample: pos.entry_time >= split_time,
         reason: "",
@@ -1709,6 +1783,7 @@ mod tests {
             first_entry: 0.0,
             adds: 0,
             refused: 0,
+            held: 0.0,
             ret,
             out_of_sample: oos,
             reason: "",

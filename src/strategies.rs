@@ -58,6 +58,16 @@ const FADED: f64 = 40.0;
 /// would decide most trades.
 const STOP_ATR: f64 = 1.5;
 
+/// Research: `LAB_STOP_ATR` overrides the initial stop of the breakout (long
+/// and short) in trend ATRs. Unset or not a positive number: `STOP_ATR`.
+fn breakout_stop_atr() -> f64 {
+    std::env::var("LAB_STOP_ATR")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|k| k.is_finite() && *k > 0.0)
+        .unwrap_or(STOP_ATR)
+}
+
 impl StrategyKind {
     pub const ALL: [StrategyKind; 3] = [
         StrategyKind::TrendPullback,
@@ -146,7 +156,7 @@ fn breakout_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
         return ShortDecision::Cover;
     }
     if price < channel_low && price < snap.ema_200 {
-        return short_with_atr_stop(snap);
+        return short_with_atr_stop(snap, breakout_stop_atr());
     }
     ShortDecision::Hold
 }
@@ -164,19 +174,19 @@ fn mean_reversion_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecis
         return ShortDecision::Cover;
     }
     if rsi > OVERBOUGHT && snap.current_price < snap.ema_200 {
-        return short_with_atr_stop(snap);
+        return short_with_atr_stop(snap, STOP_ATR);
     }
     ShortDecision::Hold
 }
 
-/// A short with its stop `STOP_ATR` trend ATRs above price. No usable ATR, no
+/// A short with its stop `stop_atr` trend ATRs above price. No usable ATR, no
 /// trade.
-fn short_with_atr_stop(snap: &IndicatorSnapshot) -> ShortDecision {
+fn short_with_atr_stop(snap: &IndicatorSnapshot, stop_atr: f64) -> ShortDecision {
     if !(snap.atr_14.is_finite() && snap.atr_14 > 0.0) {
         return ShortDecision::Hold;
     }
     ShortDecision::Enter {
-        stop_loss: snap.current_price + STOP_ATR * snap.atr_14,
+        stop_loss: snap.current_price + stop_atr * snap.atr_14,
     }
 }
 
@@ -207,6 +217,7 @@ fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSig
         return buy_with_atr_stop(
             symbol,
             snap,
+            breakout_stop_atr(),
             format!(
                 "Breakout: {price:.2} above {BREAKOUT_LOOKBACK}-bar high {channel_high:.2}, \
                  above EMA200 {:.2}",
@@ -238,6 +249,7 @@ fn mean_reversion(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> Tr
         return buy_with_atr_stop(
             symbol,
             snap,
+            STOP_ATR,
             format!(
                 "Oversold dip: signal RSI {rsi:.1} < {OVERSOLD}, price above EMA200 {:.2}",
                 snap.ema_200
@@ -247,14 +259,19 @@ fn mean_reversion(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> Tr
     hold(symbol, snap, &format!("signal RSI {rsi:.1}"))
 }
 
-/// A BUY with its stop `STOP_ATR` trend ATRs below price and a 2R target. No
+/// A BUY with its stop `stop_atr` trend ATRs below price and a 2R target. No
 /// usable ATR means no measurable risk, so no trade.
-fn buy_with_atr_stop(symbol: &str, snap: &IndicatorSnapshot, reasoning: String) -> TradeSignal {
+fn buy_with_atr_stop(
+    symbol: &str,
+    snap: &IndicatorSnapshot,
+    stop_atr: f64,
+    reasoning: String,
+) -> TradeSignal {
     let price = snap.current_price;
     if !(snap.atr_14.is_finite() && snap.atr_14 > 0.0) {
         return hold(symbol, snap, "ATR not computable");
     }
-    let stop = price - STOP_ATR * snap.atr_14;
+    let stop = price - stop_atr * snap.atr_14;
     if stop <= 0.0 {
         return hold(symbol, snap, "stop below zero");
     }
