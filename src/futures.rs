@@ -967,15 +967,30 @@ fn own_add_stop(
 ) -> (f64, f64) {
     let total = qty + add_qty;
     let avg = (qty * entry + add_qty * fill) / total;
+    (
+        avg,
+        own_stop_level(short, qty, entry, mark, total, avg, keep),
+    )
+}
+
+/// The stop of `own_add_stop` for a known new average `avg` of `total`.
+fn own_stop_level(
+    short: bool,
+    qty: f64,
+    entry: f64,
+    mark: f64,
+    total: f64,
+    avg: f64,
+    keep: f64,
+) -> f64 {
     let before = qty * (entry - mark).abs();
     let locked = keep * before / total;
     let wanted = if short { avg - locked } else { avg + locked };
-    let level = if (short && wanted > mark) || (!short && wanted < mark) {
+    if (short && wanted > mark) || (!short && wanted < mark) {
         wanted
     } else {
         avg
-    };
-    (avg, level)
+    }
 }
 
 /// One add to an owned winner when the mark has moved a further step. Only a
@@ -1091,34 +1106,68 @@ async fn own_pyramid_add<E: FuturesExchange>(
     }
 
     let side = if short { Side::Sell } else { Side::Buy };
-    let fill = match ex.market_order(symbol, side, qty, false).await {
-        Ok(f) => f,
+    // `confirmed`: the order errored but the position shows it filled.
+    let (price, filled, avg, confirmed) = match ex.market_order(symbol, side, qty, false).await {
+        Ok(fill) => {
+            let price = if fill.average_price > 0.0 {
+                fill.average_price
+            } else {
+                mark
+            };
+            let filled = if fill.filled_quantity > 0.0 {
+                fill.filled_quantity
+            } else {
+                qty
+            };
+            let avg = (held * pos.entry_price + filled * price) / (held + filled);
+            (price, filled, avg, false)
+        }
         Err(e) => {
-            if let Err(r) = owned.mark(symbol, short, recorded) {
-                warn!("{symbol}: ownership record not put back: {r}");
+            let parts = rule.parts - 1;
+            warn!("{symbol}: add {step}/{parts} failed: {e}");
+            // The error may hide a fill: the position says. A record bigger
+            // than the position is harmless, a smaller one hands it over.
+            match ex.positions().await {
+                Ok(now) => {
+                    let grew = now
+                        .iter()
+                        .find(|p| p.symbol == symbol && p.amount != 0.0 && p.is_short() == short)
+                        .filter(|p| p.amount.abs() > held * (1.0 + 1e-9) + filters.step_size / 2.0);
+                    match grew {
+                        Some(p) => (mark, p.amount.abs() - held, p.entry_price, true),
+                        None => {
+                            if let Err(r) = owned.mark(symbol, short, recorded) {
+                                warn!("{symbol}: ownership record not put back: {r}");
+                            }
+                            notifier
+                                .send(&format!(
+                                    "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Not retried."
+                                ))
+                                .await;
+                            return if is_rate_limited(&e) { Err(e) } else { Ok(()) };
+                        }
+                    }
+                }
+                Err(r) => {
+                    warn!("{symbol}: add not confirmed, record kept: {r}");
+                    notifier
+                        .send(&format!(
+                            "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Position not confirmed. Not retried."
+                        ))
+                        .await;
+                    return if is_rate_limited(&e) {
+                        Err(e)
+                    } else if is_rate_limited(&r) {
+                        Err(r)
+                    } else {
+                        Ok(())
+                    };
+                }
             }
-            warn!("{symbol}: add {step}/{} failed: {e}", rule.parts - 1);
-            notifier
-                .send(&format!(
-                    "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{} failed: `{e}`. Not retried.",
-                    rule.parts - 1
-                ))
-                .await;
-            return if is_rate_limited(&e) { Err(e) } else { Ok(()) };
         }
     };
-    let price = if fill.average_price > 0.0 {
-        fill.average_price
-    } else {
-        mark
-    };
-    let filled = if fill.filled_quantity > 0.0 {
-        fill.filled_quantity
-    } else {
-        qty
-    };
-    let (avg, level) = own_add_stop(short, held, pos.entry_price, mark, filled, price, rule.keep);
     let total = held + filled;
+    let level = own_stop_level(short, held, pos.entry_price, mark, total, avg, rule.keep);
     let grown = FuturesPosition {
         amount: if short { -total } else { total },
         entry_price: avg,
@@ -1126,10 +1175,17 @@ async fn own_pyramid_add<E: FuturesExchange>(
         ..pos.clone()
     };
     let shown = round_away(filters, level, !short);
-    let msg = format!(
-        "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` @ `{price:.2}` \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
-        rule.parts - 1
-    );
+    let msg = if confirmed {
+        format!(
+            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` (fill confirmed from the position) \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
+            rule.parts - 1
+        )
+    } else {
+        format!(
+            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` @ `{price:.2}` \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
+            rule.parts - 1
+        )
+    };
     info!("{msg}");
     notifier.send(&msg).await;
     if let Err(e) = move_stop(
@@ -3267,6 +3323,10 @@ mod tests {
         market_error: Option<String>,
         /// When above zero, the price the next market orders fill at.
         next_fill: Mutex<f64>,
+        /// The failing market order has filled all the same, as after a timeout.
+        fills_anyway: bool,
+        /// Every positions read fails.
+        positions_error: bool,
     }
 
     impl Fake {
@@ -3321,6 +3381,9 @@ mod tests {
             })
         }
         async fn positions(&self) -> Result<Vec<FuturesPosition>, String> {
+            if self.positions_error {
+                return Err("positions unavailable".into());
+            }
             Ok(self.positions.lock().unwrap().clone())
         }
         async fn trigger_orders(&self, symbol: &str) -> Result<Vec<TriggerOrder>, String> {
@@ -3352,7 +3415,7 @@ mod tests {
                 side.as_str(),
                 if reduce_only { " reduce" } else { "" }
             ));
-            if !reduce_only {
+            if !reduce_only && !self.fills_anyway {
                 if let Some(e) = &self.market_error {
                     return Err(e.clone());
                 }
@@ -3378,6 +3441,11 @@ mod tests {
                         mark_price: fill,
                         liquidation_price: 0.0,
                     }),
+                }
+            }
+            if !reduce_only && self.fills_anyway {
+                if let Some(e) = &self.market_error {
+                    return Err(e.clone());
                 }
             }
             Ok(OrderOutcome {
@@ -8437,6 +8505,55 @@ mod tests {
         let result = own_pass(&ex, &mut owned, &quiet(), 1_950.0, true).await;
         assert!(result.is_err_and(|e| is_rate_limited(&e)));
         assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_add_that_errors_but_filled_keeps_the_record_and_moves_the_stop() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-err-filled");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.market_error = Some("timeout".into());
+        ex.fills_anyway = true;
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1);
+        // The record stays raised and covers the bigger position.
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1 + 0.102)));
+        assert!(owned.is_owned(&ex.positions.lock().unwrap()[0]));
+        // The stop moved as after a normal fill: average 1974.75 less 12.38.
+        let stops = stop_prices(&ex);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((stops[0] - 1_962.37).abs() < 0.02, "{stops:?}");
+        let sent = n.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("confirmed from the position"), "{sent:?}");
+        // The next cycle keeps managing it: no hand-over, no second order.
+        own_cycle(&ex, &mut owned, false, 4).await;
+        assert!(owned.has("ETHUSDC"));
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_add_error_with_an_unreadable_position_keeps_the_record() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-err-blind");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.market_error = Some("timeout".into());
+        ex.positions_error = true;
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1 + 0.102)));
+        assert_eq!(own_legs(&dir)[0].adds, 1);
+        let sent = n.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("not confirmed"), "{sent:?}");
     }
 
     #[tokio::test]
