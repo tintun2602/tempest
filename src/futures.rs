@@ -815,7 +815,10 @@ impl OwnPyramid {
 }
 
 /// One owned position being scaled: the first fill and what the adds are
-/// measured from. Line: `SYMBOL LONG|SHORT first_price atr first_qty adds`.
+/// measured from, and the position it describes (`held` at average `entry`),
+/// so an add never lands on another trade. `pending` is a stop level still to
+/// be placed after an add (0 when none). Line: `SYMBOL LONG|SHORT first_price
+/// atr first_qty adds held entry pending`.
 #[derive(Debug, Clone, PartialEq)]
 struct OwnLeg {
     symbol: String,
@@ -824,6 +827,9 @@ struct OwnLeg {
     atr: f64,
     first_qty: f64,
     adds: u32,
+    held: f64,
+    entry: f64,
+    pending: f64,
 }
 
 fn own_pyramid_load(file: &std::path::Path) -> Vec<OwnLeg> {
@@ -840,16 +846,36 @@ fn own_pyramid_load(file: &std::path::Path) -> Vec<OwnLeg> {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split_whitespace().collect();
         let leg = match f.as_slice() {
-            [sym, side @ ("LONG" | "SHORT"), price, atr, qty, adds] => {
+            [sym, side @ ("LONG" | "SHORT"), price, atr, qty, adds, held, entry, pending] => {
                 let pos = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
-                match (pos(price), pos(atr), pos(qty), adds.parse::<u32>().ok()) {
-                    (Some(first_price), Some(atr), Some(first_qty), Some(adds)) => Some(OwnLeg {
+                let none = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+                match (
+                    pos(price),
+                    pos(atr),
+                    pos(qty),
+                    adds.parse::<u32>().ok(),
+                    pos(held),
+                    pos(entry),
+                    none(pending),
+                ) {
+                    (
+                        Some(first_price),
+                        Some(atr),
+                        Some(first_qty),
+                        Some(adds),
+                        Some(held),
+                        Some(entry),
+                        Some(pending),
+                    ) => Some(OwnLeg {
                         symbol: sym.to_string(),
                         short: *side == "SHORT",
                         first_price,
                         atr,
                         first_qty,
                         adds,
+                        held,
+                        entry,
+                        pending,
                     }),
                     _ => None,
                 }
@@ -881,13 +907,16 @@ fn own_pyramid_save(file: &std::path::Path, legs: &[OwnLeg]) -> Result<(), Strin
         .iter()
         .map(|l| {
             format!(
-                "{} {} {} {} {} {}\n",
+                "{} {} {} {} {} {} {} {} {}\n",
                 l.symbol,
                 if l.short { "SHORT" } else { "LONG" },
                 l.first_price,
                 l.atr,
                 l.first_qty,
-                l.adds
+                l.adds,
+                l.held,
+                l.entry,
+                l.pending
             )
         })
         .collect();
@@ -946,6 +975,9 @@ async fn own_pyramid_start<E: FuturesExchange>(ex: &E, symbol: &str, short: bool
         atr,
         first_qty: qty,
         adds: 0,
+        held: qty,
+        entry: price,
+        pending: 0.0,
     });
     if let Err(e) = own_pyramid_save(&file, &legs) {
         warn!("{symbol}: scaling state not saved, no adds on this position: {e}");
@@ -993,6 +1025,48 @@ fn own_stop_level(
     }
 }
 
+/// Place the stop `level` the line has pending; clear it when it is placed.
+/// Only a rate limit or a position left without a stop is an error.
+async fn own_pending_stop<E: FuturesExchange>(
+    ex: &E,
+    filters: &SymbolFilters,
+    pos: &FuturesPosition,
+    file: &std::path::Path,
+    legs: &mut [OwnLeg],
+    i: usize,
+    notifier: &Notifier,
+) -> Result<bool, String> {
+    let level = legs[i].pending;
+    let moved = move_stop(
+        ex,
+        filters,
+        pos,
+        level,
+        0.0,
+        StopMove::Keep,
+        notifier,
+        &RETRY_DELAYS,
+    )
+    .await;
+    match moved {
+        Ok(()) => {
+            legs[i].pending = 0.0;
+            if let Err(e) = own_pyramid_save(file, legs) {
+                warn!("{}: pending stop not cleared: {e}", pos.symbol);
+            }
+            Ok(true)
+        }
+        Err(e) if e.contains(NO_STOP) || is_rate_limited(&e) => Err(e),
+        Err(e) => {
+            warn!(
+                "{}: stop after the add not moved, will retry: {e}",
+                pos.symbol
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// One add to an owned winner when the mark has moved a further step. Only a
 /// rate limit or a position left without a stop is an error.
 async fn own_pyramid_add<E: FuturesExchange>(
@@ -1013,11 +1087,55 @@ async fn own_pyramid_add<E: FuturesExchange>(
     else {
         return Ok(());
     };
+    let mark = pos.mark_price;
+    let held = pos.amount.abs();
+    let tol = filters.step_size / 2.0;
+    // The line must describe this very position.
+    if held > legs[i].held + tol {
+        // A fill the line does not know of (a crash after the order, or an
+        // errored order whose position read failed): take it as the fill.
+        if !owned.is_owned(pos) {
+            own_pyramid_forget(symbol);
+            return Ok(());
+        }
+        let l = legs[i].clone();
+        legs[i].pending = own_stop_level(
+            short,
+            l.held,
+            l.entry,
+            mark,
+            held,
+            pos.entry_price,
+            rule.keep,
+        );
+        legs[i].held = held;
+        legs[i].entry = pos.entry_price;
+        if let Err(e) = own_pyramid_save(&file, &legs) {
+            warn!("{symbol}: scaling state not saved: {e}");
+        }
+        if let Err(e) = owned.mark(symbol, short, held) {
+            warn!("{symbol}: ownership record not updated: {e}");
+        }
+        info!("{symbol}: a fill the state did not know of is taken as the add");
+        own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?;
+        return Ok(());
+    }
+    if held < legs[i].held - tol || (pos.entry_price - legs[i].entry).abs() > 0.005 * legs[i].entry
+    {
+        info!("{symbol}: the position is not the one the scaling state describes; dropped");
+        own_pyramid_forget(symbol);
+        return Ok(());
+    }
+    // A stop still to be tightened comes before anything new.
+    if legs[i].pending > 0.0
+        && !own_pending_stop(ex, filters, pos, &file, &mut legs, i, notifier).await?
+    {
+        return Ok(());
+    }
     let leg = legs[i].clone();
     if leg.adds + 1 >= rule.parts {
         return Ok(());
     }
-    let mark = pos.mark_price;
     let distance = f64::from(leg.adds + 1) * rule.step_atr * leg.atr;
     let due = mark > 0.0
         && if short {
@@ -1043,7 +1161,6 @@ async fn own_pyramid_add<E: FuturesExchange>(
     };
 
     let equity = ex.account().await?.equity;
-    let held = pos.amount.abs();
     // Equal notional parts, capped at PYRAMID_MAX_X times the equity.
     let room = (rule.max_x * equity - held * mark) / mark;
     let wanted_qty = (leg.first_qty * leg.first_price / mark).min(room);
@@ -1088,7 +1205,7 @@ async fn own_pyramid_add<E: FuturesExchange>(
 
     // Record first, so the bigger position is still the bot's own when the
     // order has gone out. Then the step, so a crash does not repeat it.
-    if let Err(e) = owned.mark(symbol, short, recorded + qty) {
+    if let Err(e) = owned.mark(symbol, short, held + qty) {
         ownership_alert(
             notifier,
             &OWNED_UNSAVED_ALERTED,
@@ -1107,7 +1224,10 @@ async fn own_pyramid_add<E: FuturesExchange>(
 
     let side = if short { Side::Sell } else { Side::Buy };
     // `confirmed`: the order errored but the position shows it filled.
-    let (price, filled, avg, confirmed) = match ex.market_order(symbol, side, qty, false).await {
+    let (price, filled, avg, total, confirmed) = match ex
+        .market_order(symbol, side, qty, false)
+        .await
+    {
         Ok(fill) => {
             let price = if fill.average_price > 0.0 {
                 fill.average_price
@@ -1120,30 +1240,37 @@ async fn own_pyramid_add<E: FuturesExchange>(
                 qty
             };
             let avg = (held * pos.entry_price + filled * price) / (held + filled);
-            (price, filled, avg, false)
+            (price, filled, avg, held + filled, false)
         }
         Err(e) => {
             let parts = rule.parts - 1;
             warn!("{symbol}: add {step}/{parts} failed: {e}");
-            // The error may hide a fill: the position says. A record bigger
-            // than the position is harmless, a smaller one hands it over.
+            // The error may hide a fill: the position says. A record
+            // bigger than the position is harmless, a smaller one hands
+            // it over.
             match ex.positions().await {
                 Ok(now) => {
                     let grew = now
                         .iter()
                         .find(|p| p.symbol == symbol && p.amount != 0.0 && p.is_short() == short)
-                        .filter(|p| p.amount.abs() > held * (1.0 + 1e-9) + filters.step_size / 2.0);
+                        .filter(|p| p.amount.abs() > held * (1.0 + 1e-9) + tol);
                     match grew {
-                        Some(p) => (mark, p.amount.abs() - held, p.entry_price, true),
+                        Some(p) => (
+                            mark,
+                            p.amount.abs() - held,
+                            p.entry_price,
+                            p.amount.abs(),
+                            true,
+                        ),
                         None => {
                             if let Err(r) = owned.mark(symbol, short, recorded) {
                                 warn!("{symbol}: ownership record not put back: {r}");
                             }
                             notifier
-                                .send(&format!(
-                                    "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Not retried."
-                                ))
-                                .await;
+                                    .send(&format!(
+                                        "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Not retried."
+                                    ))
+                                    .await;
                             return if is_rate_limited(&e) { Err(e) } else { Ok(()) };
                         }
                     }
@@ -1151,10 +1278,10 @@ async fn own_pyramid_add<E: FuturesExchange>(
                 Err(r) => {
                     warn!("{symbol}: add not confirmed, record kept: {r}");
                     notifier
-                        .send(&format!(
-                            "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Position not confirmed. Not retried."
-                        ))
-                        .await;
+                            .send(&format!(
+                                "\u{26a0}\u{fe0f} *{symbol}* {label} add {step}/{parts} failed: `{e}`. Position not confirmed. Not retried."
+                            ))
+                            .await;
                     return if is_rate_limited(&e) {
                         Err(e)
                     } else if is_rate_limited(&r) {
@@ -1166,8 +1293,20 @@ async fn own_pyramid_add<E: FuturesExchange>(
             }
         }
     };
-    let total = held + filled;
+    // The record is exactly the position now: a later add by the owner makes
+    // it bigger than the record.
+    if let Err(e) = owned.mark(symbol, short, total) {
+        warn!("{symbol}: ownership record not trimmed: {e}");
+    }
     let level = own_stop_level(short, held, pos.entry_price, mark, total, avg, rule.keep);
+    // The line describes the new position and the stop still to be placed,
+    // saved before the stop is touched.
+    legs[i].held = total;
+    legs[i].entry = avg;
+    legs[i].pending = level;
+    if let Err(e) = own_pyramid_save(&file, &legs) {
+        warn!("{symbol}: scaling state not saved: {e}");
+    }
     let grown = FuturesPosition {
         amount: if short { -total } else { total },
         entry_price: avg,
@@ -1175,37 +1314,26 @@ async fn own_pyramid_add<E: FuturesExchange>(
         ..pos.clone()
     };
     let shown = round_away(filters, level, !short);
+    let moved = own_pending_stop(ex, filters, &grown, &file, &mut legs, i, notifier).await;
+    let stop_text = match &moved {
+        Ok(true) => format!("stop `{shown}`"),
+        Ok(false) => format!("stop NOT moved yet (wanted `{shown}`, retried next cycle)"),
+        Err(_) => format!("stop NOT moved (wanted `{shown}`), see the alert"),
+    };
     let msg = if confirmed {
         format!(
-            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` (fill confirmed from the position) \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
+            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` (fill confirmed from the position) \u{b7} position `{total}` avg `{avg:.2}` \u{b7} {stop_text}",
             rule.parts - 1
         )
     } else {
         format!(
-            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` @ `{price:.2}` \u{b7} position `{total}` avg `{avg:.2}` \u{b7} stop `{shown}`",
+            "\u{2795} *{symbol}* {label} add {step}/{}: `{filled}` @ `{price:.2}` \u{b7} position `{total}` avg `{avg:.2}` \u{b7} {stop_text}",
             rule.parts - 1
         )
     };
     info!("{msg}");
     notifier.send(&msg).await;
-    if let Err(e) = move_stop(
-        ex,
-        filters,
-        &grown,
-        level,
-        0.0,
-        StopMove::Keep,
-        notifier,
-        &RETRY_DELAYS,
-    )
-    .await
-    {
-        if e.contains(NO_STOP) || is_rate_limited(&e) {
-            return Err(e);
-        }
-        warn!("{symbol}: stop after the add not moved: {e}");
-    }
-    Ok(())
+    moved.map(|_| ())
 }
 
 #[derive(Debug, PartialEq)]
@@ -2914,7 +3042,19 @@ fn fmt_num(x: f64) -> String {
 
 /// One position as two short lines: size, entry, mark and P&L; then the
 /// stop, target and liquidation with how far each is from the mark.
+#[cfg(test)]
 fn status_lines(p: &FuturesPosition, orders: &[TriggerOrder]) -> (String, bool) {
+    status_lines_for(p, orders, true)
+}
+
+/// `status_lines`; `stop_near` says whether being within 1 % of the stop is
+/// a danger (the owner's positions) or by design (the bot's own, whose stop
+/// follows the mark closely after an add).
+fn status_lines_for(
+    p: &FuturesPosition,
+    orders: &[TriggerOrder],
+    stop_near: bool,
+) -> (String, bool) {
     let short = p.is_short();
     let closing = if short { Side::Buy } else { Side::Sell };
     let qty = p.amount.abs();
@@ -2960,7 +3100,7 @@ fn status_lines(p: &FuturesPosition, orders: &[TriggerOrder]) -> (String, bool) 
     ];
     match stop {
         Some(sl) => {
-            danger |= away(sl) < 1.0;
+            danger |= stop_near && away(sl) < 1.0;
             lines.push(format!("SL: {} ({:.1} % unna)", fmt_num(sl), away(sl)));
             if covered + 1e-9 < qty {
                 danger = true;
@@ -3018,7 +3158,7 @@ fn status_with(
             .iter()
             .find(|(s, _)| s == &p.symbol)
             .map_or(&none, |(_, l)| l);
-        let (text, danger) = status_lines(p, list);
+        let (text, danger) = status_lines_for(p, list, !quiet.contains(&p.symbol));
         let (stop, target) = stop_and_target(p, list);
         let mark = p.mark_price;
         let seen = Seen {
@@ -3327,6 +3467,11 @@ mod tests {
         fills_anyway: bool,
         /// Every positions read fails.
         positions_error: bool,
+        /// This stop price is refused this many times (all the retries of one
+        /// attempt), then accepted.
+        reject_stop_once: Mutex<(f64, u32)>,
+        /// When above zero, market orders fill only this share of the quantity.
+        fill_share: f64,
     }
 
     impl Fake {
@@ -3421,6 +3566,11 @@ mod tests {
                 }
             }
             let fill = self.fills_at();
+            let quantity = if self.fill_share > 0.0 && !reduce_only {
+                quantity * self.fill_share
+            } else {
+                quantity
+            };
             if self.grows && !reduce_only {
                 let signed = if side == Side::Buy {
                     quantity
@@ -3470,6 +3620,13 @@ mod tests {
             if kind == TriggerKind::Stop {
                 if self.reject_stop_at == Some(price) {
                     return Err("rejected".into());
+                }
+                {
+                    let mut once = self.reject_stop_once.lock().unwrap();
+                    if (once.0 - price).abs() < 1e-6 && once.1 > 0 {
+                        once.1 -= 1;
+                        return Err("rejected for now".into());
+                    }
                 }
                 let mut left = self.stop_failures.lock().unwrap();
                 if *left > 0 {
@@ -8129,6 +8286,9 @@ mod tests {
                 atr: 100.0,
                 first_qty: 0.1,
                 adds: 0,
+                held: 0.1,
+                entry: 2_000.0,
+                pending: 0.0,
             }],
         )
         .unwrap();
@@ -8249,6 +8409,9 @@ mod tests {
                 atr,
                 first_qty: qty,
                 adds: 0,
+                held: qty,
+                entry: 1_500.0,
+                pending: 0.0,
             }]
         );
         // The line survives a restart: it is read back from the file.
@@ -8320,6 +8483,9 @@ mod tests {
                 atr: 61.25,
                 first_qty: 0.1 + 0.2,
                 adds: 1,
+                held: 0.1 + 0.2,
+                entry: 2_000.5,
+                pending: 0.0,
             },
             OwnLeg {
                 symbol: "BTCUSDC".into(),
@@ -8328,6 +8494,9 @@ mod tests {
                 atr: 1_100.0,
                 first_qty: 0.003,
                 adds: 0,
+                held: 0.003,
+                entry: 45_210.0,
+                pending: 0.0,
             },
         ];
         own_pyramid_save(&file, &legs).unwrap();
@@ -8335,7 +8504,7 @@ mod tests {
         assert!(!dir.join("own-pyramid.tmp").exists());
         std::fs::write(
             &file,
-            "ETHUSDC LONG 1 2 3 0\nnonsense\nBTCUSDC SIDEWAYS 1 2 3 0\nSOLUSDC LONG 1 2 3\n\
+            "ETHUSDC LONG 1 2 3 0 3 1 0\nBNBUSDC LONG 1 2 3 0\nnonsense\nBTCUSDC SIDEWAYS 1 2 3 0\nSOLUSDC LONG 1 2 3\n\
              XRPUSDC LONG 0 2 3 0\nDOGEUSDC LONG 1 NaN 3 0\nADAUSDC LONG 1 2 3 -1\n\n",
         )
         .unwrap();
@@ -8554,6 +8723,228 @@ mod tests {
         let sent = n.sent();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].contains("not confirmed"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_line_must_describe_the_position_it_adds_to() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = quiet();
+        // A.1: the position is the one on the line: the add goes ahead.
+        let dir = state_dir("own-line-same");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+        let l = &own_legs(&dir)[0];
+        assert_eq!((l.held, l.pending), (0.1 + 0.102, 0.0));
+        assert!((l.entry - 1_974.752).abs() < 1e-3, "{l:?}");
+
+        // A.2: bigger than the line says, still the record's: an add filled
+        // that the line never heard of. Taken as the fill: stop moved, line
+        // and record follow the position, no new add.
+        let dir = state_dir("own-line-bigger");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        {
+            let mut held = ex.positions.lock().unwrap();
+            held[0].amount = -0.202;
+            held[0].entry_price = 1_974.75;
+        }
+        owned.mark("ETHUSDC", true, 0.1 + 0.102).unwrap();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        let stops = stop_prices(&ex);
+        assert_eq!(stops.len(), 1);
+        assert!((stops[0] - 1_962.37).abs() < 0.02, "{stops:?}");
+        let l = &own_legs(&dir)[0];
+        assert_eq!(
+            (l.held, l.entry, l.pending, l.adds),
+            (0.202, 1_974.75, 0.0, 0)
+        );
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.202)));
+
+        // A.3: smaller, or at another price: not this trade. The line goes
+        // and nothing else happens.
+        for (name, amount, entry) in [
+            ("own-line-smaller", -0.05, 2_000.0),
+            ("own-line-price", -0.1, 1_900.0),
+        ] {
+            let dir = state_dir(name);
+            std::env::set_var("STATE_DIR", &dir);
+            let (ex, mut owned) = own_setup(true, 1_900.0, &dir);
+            {
+                let mut held = ex.positions.lock().unwrap();
+                held[0].amount = amount;
+                held[0].entry_price = entry;
+            }
+            own_pass(&ex, &mut owned, &n, 1_900.0, true).await.unwrap();
+            assert!(markets(&ex).is_empty(), "{name}: {:?}", ex.log());
+            assert!(own_legs(&dir).is_empty(), "{name}");
+            assert_eq!(stop_prices(&ex), vec![2_100.0], "{name}");
+            assert!(!ex.log().iter().any(|c| c.starts_with("cancel")), "{name}");
+            assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1)), "{name}");
+        }
+
+        // The scenario: the bot's short stopped out, the owner opened a short
+        // on the pair no bigger than the record before a flat cycle ran.
+        let dir = state_dir("own-line-owner");
+        std::env::set_var("STATE_DIR", &dir);
+        let (ex, mut owned) = own_setup(true, 1_900.0, &dir);
+        {
+            let mut held = ex.positions.lock().unwrap();
+            held[0].amount = -0.08;
+            held[0].entry_price = 1_990.0;
+            held[0].mark_price = 1_900.0;
+        }
+        own_cycle(&ex, &mut owned, false, 4).await;
+        assert!(markets(&ex).is_empty(), "{:?}", ex.log());
+        assert_eq!(stop_prices(&ex), vec![2_100.0]);
+        assert!(own_legs(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_that_could_not_be_moved_is_kept_and_retried() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-pending");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        *ex.reject_stop_once.lock().unwrap() = (1_962.37, 4);
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(markets(&ex).len(), 1);
+        // The old stop was put back; the wanted level waits in the file.
+        assert_eq!(stop_prices(&ex), vec![2_100.0]);
+        let text = std::fs::read_to_string(dir.join(OWN_PYRAMID_FILE)).unwrap();
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(fields.len(), 9, "{text}");
+        assert!(
+            (fields[8].parse::<f64>().unwrap() - 1_962.376).abs() < 1e-3,
+            "{text}"
+        );
+        // The message says so (sent after the stop was tried).
+        let sent = n.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("stop NOT moved yet"), "{sent:?}");
+        // A new process, the next cycle: retried before anything else, once.
+        let mut owned = Owned::load(dir.join(OWNED_FILE));
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        let stops = stop_prices(&ex);
+        assert_eq!(stops.len(), 1);
+        assert!((stops[0] - 1_962.37).abs() < 0.02, "{stops:?}");
+        assert_eq!(own_legs(&dir)[0].pending, 0.0);
+        assert_eq!(markets(&ex).len(), 1, "no second add: {:?}", ex.log());
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        assert_eq!(count(&ex, "cancel"), 2, "no third attempt: {:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_message_follows_the_stop_move_and_says_where_the_stop_is() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-message");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        let n = quiet();
+        own_pass(&ex, &mut owned, &n, 1_950.0, true).await.unwrap();
+        let sent = n.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("stop `1962.37`"), "{sent:?}");
+        // The stop was placed before the message was sent.
+        let log = ex.log();
+        assert!(
+            log.iter().any(|c| c.starts_with("trigger Stop BUY 1962")),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_record_follows_what_filled_and_a_later_owner_add_is_handed_over() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("own-slack");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let (mut ex, mut owned) = own_setup(true, 1_950.0, &dir);
+        ex.fill_share = 0.5;
+        ex.probe = Some(dir.join(OWNED_FILE));
+        own_pass(&ex, &mut owned, &quiet(), 1_950.0, true)
+            .await
+            .unwrap();
+        // Before the order: held + planned. After: held + filled.
+        let log = ex.log();
+        assert!(
+            log.iter()
+                .any(|c| c == &format!("record Some(\"ETHUSDC SHORT {}\\n\")", 0.1_f64 + 0.102)),
+            "{log:?}"
+        );
+        assert_eq!(owned.entry_of("ETHUSDC"), Some((true, 0.1 + 0.051)));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(OWNED_FILE)).unwrap(),
+            format!("ETHUSDC SHORT {}\n", 0.1_f64 + 0.051)
+        );
+        assert!(owned.is_owned(&ex.positions.lock().unwrap()[0]));
+        // The owner adds a little by hand: bigger than the record, so his.
+        ex.positions.lock().unwrap()[0].amount -= 0.01;
+        own_cycle(&ex, &mut owned, false, 4).await;
+        assert!(!owned.has("ETHUSDC"));
+        assert!(own_legs(&dir).is_empty());
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[test]
+    fn the_stop_warning_is_for_liquidation_only_on_the_bots_own_pairs() {
+        let pos = FuturesPosition {
+            symbol: "BTCUSDC".into(),
+            amount: -0.2468,
+            entry_price: 47_798.5,
+            mark_price: 47_372.0,
+            liquidation_price: 50_070.5,
+        };
+        // The stop 0.7 % from the mark, as right after an add.
+        let near_stop = vec![(
+            "BTCUSDC".to_string(),
+            vec![TriggerOrder {
+                id: 1,
+                kind: Some(TriggerKind::Stop),
+                side: Side::Buy,
+                trigger_price: 47_700.0,
+                quantity: 0.0,
+            }],
+        )];
+        let fresh = || StatusClock {
+            hourly: 0,
+            seen: Default::default(),
+            warned: Vec::new(),
+            started: false,
+        };
+        let warned = |out: &[String]| out.iter().any(|m| m.contains("Nær SL eller likvidasjon"));
+        let own = BTreeSet::from(["BTCUSDC".to_string()]);
+        let theirs = BTreeSet::new();
+        let t0 = 10 * HOUR_MS;
+        let p = std::slice::from_ref(&pos);
+        // The bot's own: near the stop is by design.
+        assert!(!warned(&status_with(&mut fresh(), t0, p, &near_stop, &own)));
+        // The owner's: near the stop is a warning.
+        assert!(warned(&status_with(
+            &mut fresh(),
+            t0,
+            p,
+            &near_stop,
+            &theirs
+        )));
+        // The bot's own, near liquidation: still a warning.
+        let near_liq = FuturesPosition {
+            liquidation_price: 47_700.0,
+            ..pos.clone()
+        };
+        assert!(warned(&status_with(
+            &mut fresh(),
+            t0,
+            std::slice::from_ref(&near_liq),
+            &near_stop,
+            &own
+        )));
     }
 
     #[tokio::test]
