@@ -314,11 +314,7 @@ pub async fn run<M: MarketDataProvider>(client: &M, config: &Config) {
             &costs,
             &params,
             venue,
-            if std::env::var("LAB_ONLY_BREAKOUT").is_ok_and(|v| v.trim() == "1") {
-                &[StrategyKind::Breakout]
-            } else {
-                &StrategyKind::ALL
-            },
+            &only_kinds(),
         );
         if let Some(path) = adds_csv {
             let rows = ADD_LOG.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
@@ -574,6 +570,22 @@ fn ratchet_bar() -> bool {
 /// the signal bar; default `now` (effective from the next path candle).
 fn add_stop_bar() -> bool {
     std::env::var("LAB_ADD_STOP").is_ok_and(|v| v.trim() == "bar")
+}
+
+/// Research: `LAB_ONLY=<strategy name>` (or `LAB_ONLY_BREAKOUT=1`) simulates one
+/// strategy only; its trades do not depend on the others.
+fn only_kinds() -> Vec<StrategyKind> {
+    let one = std::env::var("LAB_ONLY").unwrap_or_default();
+    let one = one.trim();
+    if !one.is_empty() {
+        if let Some(k) = StrategyKind::ALL.iter().find(|k| k.name() == one) {
+            return vec![*k];
+        }
+    }
+    if std::env::var("LAB_ONLY_BREAKOUT").is_ok_and(|v| v.trim() == "1") {
+        return vec![StrategyKind::Breakout];
+    }
+    StrategyKind::ALL.to_vec()
 }
 
 /// Replay one pair. Pure, so it is testable on synthetic candles.
