@@ -90,6 +90,33 @@ pub struct StrategyParams {
     /// Volume confirmation (lab): enter only when the signal bar's volume is
     /// at least this many times the mean of the 20 bars before it. Zero is off.
     pub entry_volume_mult: f64,
+    /// The initial stop's distance from price, in trend-interval ATRs, for the
+    /// breakout and mean-reversion strategies (`STOP_ATR`). A tighter stop buys
+    /// a bigger position for the same risk.
+    pub stop_atr: f64,
+}
+
+/// The initial stop distance in ATRs when `STOP_ATR` is unset or rejected.
+pub const DEFAULT_STOP_ATR: f64 = 1.5;
+/// The range `STOP_ATR` is accepted in; anything else falls back to the default.
+pub const STOP_ATR_RANGE: std::ops::RangeInclusive<f64> = 0.2..=3.0;
+
+/// `STOP_ATR` as the bot reads it: the value when it is finite and inside
+/// [`STOP_ATR_RANGE`], else `None`.
+pub fn parse_stop_atr(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && STOP_ATR_RANGE.contains(v))
+}
+
+/// The raw `STOP_ATR` when it is set but rejected, for the startup warning.
+pub fn rejected_stop_atr() -> Option<String> {
+    let raw = std::env::var("STOP_ATR").ok()?;
+    if raw.trim().is_empty() || parse_stop_atr(&raw).is_some() {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Buffers used when `ENTRY_BUFFER_ATR` / `EXIT_BUFFER_ATR` are unset. Change
@@ -109,6 +136,7 @@ impl Default for StrategyParams {
             lock_share: 0.0,
             entry_rsi_1h: 0.0,
             entry_volume_mult: 0.0,
+            stop_atr: DEFAULT_STOP_ATR,
         }
     }
 }
@@ -133,6 +161,10 @@ impl StrategyParams {
             lock_share: (read("LOCK_PCT", 50.0) / 100.0).min(1.0),
             entry_rsi_1h: read("ENTRY_RSI_1H", 0.0).min(50.0),
             entry_volume_mult: read("ENTRY_VOLUME_MULT", 0.0),
+            stop_atr: std::env::var("STOP_ATR")
+                .ok()
+                .and_then(|v| parse_stop_atr(&v))
+                .unwrap_or(defaults.stop_atr),
         }
     }
 
@@ -787,5 +819,39 @@ mod tests {
             ..Default::default()
         };
         assert!(EntryConditions::evaluate(&snap, &buffered).trend_bullish);
+    }
+
+    static STOP_ATR_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn stop_atr_is_read_only_when_finite_and_in_range() {
+        let _env = STOP_ATR_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("STOP_ATR");
+        assert_eq!(StrategyParams::from_env().stop_atr, 1.5, "unset");
+        assert_eq!(rejected_stop_atr(), None, "unset is not a rejection");
+        for (raw, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            (" 2 ", 2.0),
+            ("0.2", 0.2),
+            ("3", 3.0),
+            ("0.19", 1.5),
+            ("3.01", 1.5),
+            ("abc", 1.5),
+            ("-1", 1.5),
+            ("0", 1.5),
+            ("NaN", 1.5),
+            ("inf", 1.5),
+            ("", 1.5),
+        ] {
+            std::env::set_var("STOP_ATR", raw);
+            assert_eq!(StrategyParams::from_env().stop_atr, want, "{raw:?}");
+            let rejected = !raw.trim().is_empty() && want == 1.5 && raw.trim() != "1.5";
+            assert_eq!(rejected_stop_atr().is_some(), rejected, "{raw:?}");
+        }
+        std::env::remove_var("STOP_ATR");
+        assert_eq!(StrategyParams::default().stop_atr, DEFAULT_STOP_ATR);
+        assert_eq!(parse_stop_atr("0.5"), Some(0.5));
+        assert_eq!(parse_stop_atr("NaN"), None);
     }
 }

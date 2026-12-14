@@ -205,6 +205,14 @@ async fn main() {
         "Signal buffers: entry {:.2} ATR | exit {:.2} ATR",
         params.entry_buffer_atr, params.exit_buffer_atr
     );
+    info!("Initial stop {} x trend ATR (STOP_ATR)", params.stop_atr);
+    if let Some(raw) = strategy::rejected_stop_atr() {
+        warn!(
+            "STOP_ATR={raw:?} is not a number in {:?}; using {}",
+            strategy::STOP_ATR_RANGE,
+            params.stop_atr
+        );
+    }
 
     // Detect positions held from a prior crash that lack OCO protection.
     reconcile_positions(&client, &config, &mut risk_manager, &notifier).await;

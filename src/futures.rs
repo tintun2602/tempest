@@ -7,8 +7,10 @@
 //! Decisions follow the lab: the strategy is evaluated on the last *closed*
 //! signal candle, the short side is the strategy's mirror (`evaluate_short`),
 //! and positions are sized from the stop, capped at `MAX_NOTIONAL_FRACTION` x
-//! `LEVERAGE` of available margin. Each entry gets a mark-price stop and a 2R
-//! target, both closing the whole position. A position found without a stop
+//! `LEVERAGE` of available margin. An entry is sized and stopped from the live
+//! 1-minute price (the planned stop distance kept), and skipped when that price
+//! has moved a full stop distance from the signal candle's close. Each entry
+//! gets a mark-price stop and a 2R target, both closing the whole position. A position found without a stop
 //! gets one at once; one found with its stop but no target gets the 2R target
 //! back, as long as the stop still shows the original risk.
 //!
@@ -49,10 +51,12 @@ const MAX_NOTIONAL_FRACTION: f64 = 0.95;
 /// Maintenance margin rate for the pre-trade liquidation estimate. Binance's
 /// first tier is 0.4%; rounded up to err toward liquidating early.
 const MAINT_MARGIN: f64 = 0.005;
-/// A position found without a stop gets one this many trend ATRs from mark.
-const EMERGENCY_STOP_ATR: f64 = 1.5;
-/// ...or this far from mark when no ATR is available.
+/// A position found without a stop gets one `STOP_ATR` trend ATRs from mark
+/// (the distance it was sized for), or this far from mark when no ATR is
+/// available.
 const EMERGENCY_STOP_FRACTION: f64 = 0.02;
+/// ...and never farther than this share of the way to liquidation.
+const EMERGENCY_STOP_LIQ_SHARE: f64 = 0.8;
 /// Same windows the spot loop requests; one extra signal bar because the
 /// forming one is dropped.
 const TREND_LIMIT: u32 = 250;
@@ -137,6 +141,18 @@ pub async fn run(config: &Config) {
         config.trend_interval,
         config.signal_interval
     );
+    info!(
+        "Initial stop {} x trend ATR (STOP_ATR; default {})",
+        params.stop_atr,
+        crate::strategy::DEFAULT_STOP_ATR
+    );
+    if let Some(raw) = crate::strategy::rejected_stop_atr() {
+        warn!(
+            "STOP_ATR={raw:?} is not a number in {:?}; using {}",
+            crate::strategy::STOP_ATR_RANGE,
+            params.stop_atr
+        );
+    }
     if params.trailing_stop_atr > 0.0 {
         info!(
             "Trailing stop {} x ATR; new entries get no fixed target",
@@ -1441,6 +1457,7 @@ async fn manage_symbol<E: FuturesExchange>(
             &filters,
             pos,
             snap.as_ref().map(|s| s.atr_14),
+            params.stop_atr,
             notifier,
             &RETRY_DELAYS,
         )
@@ -1588,10 +1605,47 @@ async fn manage_symbol<E: FuturesExchange>(
             return Ok(Traded::Nothing);
         }
     }
+    // The stop distance was planned from the last closed candle, but the
+    // order fills at the live price, and the same closed candle keeps
+    // signalling for hours. Size and stop from the live price instead, with
+    // the planned distance; no live price, no entry.
+    let distance = (stop - snap.current_price).abs();
+    let live = match ex.klines(symbol, "1m", 2).await {
+        Ok(c) => c
+            .last()
+            .map(|c| c.close)
+            .filter(|p| p.is_finite() && *p > 0.0),
+        Err(e) if is_rate_limited(&e) => return Err(e),
+        Err(e) => {
+            info!("{symbol}: no live price ({e}); entry waits for the next cycle");
+            return Ok(Traded::Nothing);
+        }
+    };
+    let Some(live) = live else {
+        info!("{symbol}: no live price; entry waits for the next cycle");
+        return Ok(Traded::Nothing);
+    };
+    if (live - snap.current_price).abs() >= distance {
+        info!(
+            "{symbol}: signal no longer near its close: live {live:.2} against {:.2}, stop \
+             distance {distance:.2}",
+            snap.current_price
+        );
+        return Ok(Traded::Nothing);
+    }
+    let stop = if short {
+        live + distance
+    } else {
+        live - distance
+    };
+    if stop <= 0.0 {
+        info!("{symbol}: stop {stop:.2} from the live price is below zero; no entry");
+        return Ok(Traded::Nothing);
+    }
     let account = ex.account().await?;
     let plan = match plan_entry(
         short,
-        snap.current_price,
+        live,
         stop,
         account.equity,
         account.available,
@@ -1832,7 +1886,7 @@ async fn open_position<E: FuturesExchange>(
     let label = if short { "SHORT" } else { "LONG" };
 
     // An unknown fill price cannot show the stop is on the wrong side; the
-    // stop was planned from the last close, so it goes in.
+    // stop was planned from the live price, so it goes in.
     let stop_ok = price <= 0.0 || if short { stop > price } else { stop < price };
     let stop_price = round_away(filters, stop, short);
     let placed = if stop_ok {
@@ -1943,13 +1997,17 @@ async fn close_position<E: FuturesExchange>(
     Ok(())
 }
 
-/// Give `pos` a stop if it has none on its closing side. Retried like the
-/// stop of a new entry; if it still fails the error starts with `NO_STOP`.
+/// Give `pos` a stop if it has none on its closing side: `stop_atr` x `atr`
+/// from the mark (the distance the position was sized for), 2 % without a
+/// usable ATR, and never beyond `EMERGENCY_STOP_LIQ_SHARE` of the way to
+/// the liquidation price. Retried like the stop of a new entry; if it still
+/// fails the error starts with `NO_STOP`.
 async fn ensure_stop<E: FuturesExchange>(
     ex: &E,
     filters: &SymbolFilters,
     pos: &FuturesPosition,
     atr: Option<f64>,
+    stop_atr: f64,
     notifier: &Notifier,
     retry: &[Duration],
 ) -> Result<(), String> {
@@ -1970,10 +2028,22 @@ async fn ensure_stop<E: FuturesExchange>(
     } else {
         pos.entry_price
     };
-    let distance = atr
+    let mut distance = atr
         .filter(|a| a.is_finite() && *a > 0.0)
-        .map_or(mark * EMERGENCY_STOP_FRACTION, |a| EMERGENCY_STOP_ATR * a)
+        .map_or(mark * EMERGENCY_STOP_FRACTION, |a| stop_atr * a)
         .min(mark * 0.5);
+    // A liquidation price on the losing side of the mark is a hard limit: a
+    // stop beyond it would never fill before the venue closes the position.
+    let liq = pos.liquidation_price;
+    if liq > 0.0
+        && if pos.is_short() {
+            liq > mark
+        } else {
+            liq < mark
+        }
+    {
+        distance = distance.min(EMERGENCY_STOP_LIQ_SHARE * (mark - liq).abs());
+    }
     let stop = if pos.is_short() {
         mark + distance
     } else {
@@ -3545,6 +3615,13 @@ mod tests {
         reject_stop_once: Mutex<(f64, u32)>,
         /// When above zero, market orders fill only this share of the quantity.
         fill_share: f64,
+        /// The close of the forming 1m candle, when it is not the snapshot's
+        /// price (the last close of the served candles).
+        live_price: Option<f64>,
+        /// Every 1m klines request fails with this error.
+        live_error: Option<String>,
+        /// Every 1m klines request returns no candle.
+        live_empty: bool,
     }
 
     impl Fake {
@@ -3568,7 +3645,36 @@ mod tests {
     }
 
     impl FuturesExchange for Fake {
-        async fn klines(&self, symbol: &str, _: &str, _: u32) -> Result<Vec<Candle>, String> {
+        async fn klines(
+            &self,
+            symbol: &str,
+            interval: &str,
+            _: u32,
+        ) -> Result<Vec<Candle>, String> {
+            if interval == "1m" {
+                self.push(format!("klines1m {symbol}"));
+                if let Some(e) = &self.live_error {
+                    return Err(e.clone());
+                }
+                if self.live_empty {
+                    return Ok(Vec::new());
+                }
+                let price = self.live_price.unwrap_or_else(|| {
+                    self.candles
+                        .as_ref()
+                        .and_then(|c| c.last())
+                        .map_or(2_000.0, |c| c.close)
+                });
+                return Ok(vec![Candle {
+                    open_time: 0,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: 1.0,
+                    close_time: 1,
+                }]);
+            }
             self.push(format!("klines {symbol}"));
             if let Some(e) = &self.klines_error {
                 return Err(e.clone());
@@ -4491,10 +4597,18 @@ mod tests {
     async fn an_unprotected_position_gets_an_emergency_stop() {
         let ex = Fake::default();
         let f = eth("ETHUSDC");
-        ensure_stop(&ex, &f, &position(-0.02), Some(40.0), &quiet(), &NO_WAIT)
-            .await
-            .unwrap();
-        ensure_stop(&ex, &f, &position(0.02), None, &quiet(), &NO_WAIT)
+        ensure_stop(
+            &ex,
+            &f,
+            &position(-0.02),
+            Some(40.0),
+            1.5,
+            &quiet(),
+            &NO_WAIT,
+        )
+        .await
+        .unwrap();
+        ensure_stop(&ex, &f, &position(0.02), None, 1.5, &quiet(), &NO_WAIT)
             .await
             .unwrap();
         assert_eq!(
@@ -4518,6 +4632,7 @@ mod tests {
             &eth("ETHUSDC"),
             &position(0.02),
             Some(40.0),
+            1.5,
             &quiet(),
             &NO_WAIT,
         )
@@ -4530,12 +4645,80 @@ mod tests {
             &eth("ETHUSDC"),
             &position(-0.02),
             Some(40.0),
+            1.5,
             &quiet(),
             &NO_WAIT,
         )
         .await
         .unwrap();
         assert_eq!(ex.log(), vec!["trigger Stop BUY 2060"]);
+    }
+
+    fn with_liquidation(mut pos: FuturesPosition, liq: f64) -> FuturesPosition {
+        pos.liquidation_price = liq;
+        pos
+    }
+
+    /// The stop `ensure_stop` placed on a bare exchange, as a price.
+    async fn emergency_stop(pos: &FuturesPosition, atr: Option<f64>, stop_atr: f64) -> f64 {
+        let ex = Fake::default();
+        ensure_stop(&ex, &eth("ETHUSDC"), pos, atr, stop_atr, &quiet(), &NO_WAIT)
+            .await
+            .unwrap();
+        let log = ex.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        log[0].rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_emergency_stop_distance_follows_stop_atr() {
+        // Mark 2000, ATR 40.
+        for (stop_atr, distance) in [(0.5, 20.0), (1.5, 60.0), (3.0, 120.0)] {
+            assert_eq!(
+                emergency_stop(&position(-0.02), Some(40.0), stop_atr).await,
+                2_000.0 + distance
+            );
+            assert_eq!(
+                emergency_stop(&position(0.02), Some(40.0), stop_atr).await,
+                2_000.0 - distance
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_emergency_stop_never_lies_beyond_liquidation() {
+        // 3 ATR = 120 away, but liquidation is 100 away: 80 % of 100.
+        assert_eq!(
+            emergency_stop(&with_liquidation(position(-0.02), 2_100.0), Some(40.0), 3.0).await,
+            2_080.0
+        );
+        assert_eq!(
+            emergency_stop(&with_liquidation(position(0.02), 1_900.0), Some(40.0), 3.0).await,
+            1_920.0
+        );
+        // The 2 % fallback (40) is capped too: liquidation 30 away.
+        assert_eq!(
+            emergency_stop(&with_liquidation(position(-0.02), 2_030.0), None, 1.5).await,
+            2_024.0
+        );
+        assert_eq!(
+            emergency_stop(&with_liquidation(position(0.02), 1_970.0), None, 1.5).await,
+            1_976.0
+        );
+        // Liquidation farther away than the stop: the stop is unchanged.
+        assert_eq!(
+            emergency_stop(&with_liquidation(position(-0.02), 2_500.0), Some(40.0), 1.5).await,
+            2_060.0
+        );
+        // No liquidation price, or one on the winning side: unchanged.
+        for (amount, liq) in [(-0.02, 0.0), (0.02, 0.0), (-0.02, 1_900.0), (0.02, 2_100.0)] {
+            let stop =
+                emergency_stop(&with_liquidation(position(amount), liq), Some(40.0), 3.0).await;
+            assert_eq!(stop, if amount < 0.0 { 2_120.0 } else { 1_880.0 }, "{liq}");
+        }
+        // No ATR keeps the 2 % fallback.
+        assert_eq!(emergency_stop(&position(-0.02), None, 0.5).await, 2_040.0);
+        assert_eq!(emergency_stop(&position(0.02), None, 3.0).await, 1_960.0);
     }
 
     fn stop_at(id: u64, price: f64) -> TriggerOrder {
@@ -4967,6 +5150,7 @@ mod tests {
             &eth("ETHUSDC"),
             &position(0.02),
             None,
+            1.5,
             &quiet(),
             &NO_WAIT,
         )
@@ -8262,6 +8446,226 @@ mod tests {
         assert!(sent.contains("closed (signal exit)"), "{sent}");
         assert!(!sent.contains("lukket"), "{sent}");
         reset_status();
+    }
+
+    // ----- the entry is planned from the live price -----
+
+    /// What the planned stop distance is for `entry_fake`'s candles.
+    fn planned_distance() -> (f64, f64) {
+        let candles = breakout_candles();
+        let close = candles.last().unwrap().close;
+        let atr = strategy::compute_indicators(&candles, &candles, close)
+            .unwrap()
+            .atr_14;
+        (close, 1.5 * atr)
+    }
+
+    /// One cycle on a flat ETHUSDC; the live price served as `ex` says.
+    async fn live_cycle(ex: &Fake, config: &Config, params: &StrategyParams) -> Owned {
+        let mut risk = RiskManager::with_risk_per_trade(100.0, 0.01);
+        let mut owned = Owned::load(crate::risk::state_dir_from_env().join(OWNED_FILE));
+        run_cycle(
+            ex,
+            config,
+            20,
+            &mut risk,
+            &quiet(),
+            params,
+            no_wallet(),
+            &mut owned,
+        )
+        .await
+        .unwrap();
+        owned
+    }
+
+    /// The price of the first logged call starting with `what`.
+    fn logged_price(ex: &Fake, what: &str) -> f64 {
+        let log = ex.log();
+        let line = log.iter().find(|c| c.starts_with(what)).unwrap();
+        line.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    fn nothing_placed_or_recorded(ex: &Fake, dir: &std::path::Path, what: &str) {
+        let log = ex.log();
+        assert!(
+            !log.iter().any(|c| c.starts_with("market")
+                || c.starts_with("trigger")
+                || c.starts_with("cancel")
+                || c.starts_with("leverage")),
+            "{what}: {log:?}"
+        );
+        assert!(!dir.join(OWNED_FILE).exists(), "{what}: ownership record");
+        assert!(!dir.join(OWN_PYRAMID_FILE).exists(), "{what}: scaling line");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_entry_keeps_its_stop_distance_from_the_live_price() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (close, distance) = planned_distance();
+        // A high risk so the margin cap (which depends on the price) binds.
+        let mut config = breakout_config();
+        config.risk_per_trade = 1.0;
+        let dir = state_dir("live-entry");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let mut quantities = Vec::new();
+        for (name, drift) in [("above", 0.8 * distance), ("below", -0.8 * distance)] {
+            let live = close + drift;
+            let ex = Fake {
+                live_price: Some(live),
+                ..entry_fake()
+            };
+            live_cycle(&ex, &config, &quiet_params()).await;
+            assert_eq!(count(&ex, "klines1m"), 1, "{name}: {:?}", ex.log());
+            let stop = logged_price(&ex, "trigger Stop SELL");
+            assert!((stop - (live - distance)).abs() <= 0.011, "{name}: {stop}");
+            // Sized as plan_entry sizes it at the live price.
+            let account = ex.account().await.unwrap();
+            let plan = plan_entry(
+                false,
+                live,
+                live - distance,
+                account.equity,
+                account.available,
+                config.risk_per_trade,
+                20,
+                config.max_open_positions,
+                &eth("ETHUSDC"),
+            )
+            .unwrap();
+            let qty = logged_price(&ex, "market BUY");
+            assert_eq!(qty, plan.quantity, "{name}");
+            quantities.push(qty);
+            std::fs::remove_file(dir.join(OWNED_FILE)).unwrap();
+        }
+        assert!(quantities[0] < quantities[1], "{quantities:?}");
+        // Unchanged price: the stop is where it always was.
+        let ex = entry_fake();
+        live_cycle(&ex, &config, &quiet_params()).await;
+        let stop = logged_price(&ex, "trigger Stop SELL");
+        assert!((stop - (close - distance)).abs() <= 0.011, "{stop}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_short_entry_keeps_its_stop_distance_from_the_live_price() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("live-short");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let candles = falling_candles();
+        let close = candles.last().unwrap().close;
+        let atr = strategy::compute_indicators(&candles, &candles, close)
+            .unwrap()
+            .atr_14;
+        let distance = 1.5 * atr;
+        let live = close + 0.5 * distance;
+        let ex = Fake {
+            candles: Some(candles),
+            fill_price: close,
+            live_price: Some(live),
+            ..Default::default()
+        };
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert!(!markets(&ex).is_empty(), "{:?}", ex.log());
+        assert!(markets(&ex)[0].starts_with("market SELL"), "{:?}", ex.log());
+        let stop = logged_price(&ex, "trigger Stop BUY");
+        assert!((stop - (live + distance)).abs() <= 0.011, "{stop}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_price_that_ran_a_full_stop_distance_places_nothing() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (close, distance) = planned_distance();
+        for (name, live) in [
+            ("up exactly", close + distance),
+            ("down exactly", close - distance),
+            ("up through", close + 3.0 * distance),
+            ("down through", close - 3.0 * distance),
+        ] {
+            let dir = state_dir("live-drift");
+            let _vars = OwnEnv::new(&dir, &[]);
+            let ex = Fake {
+                live_price: Some(live),
+                ..entry_fake()
+            };
+            let owned = live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+            nothing_placed_or_recorded(&ex, &dir, name);
+            assert!(!owned.has("ETHUSDC"), "{name}");
+            assert_eq!(count(&ex, "klines1m"), 1, "{name}: asked once");
+        }
+        // Just inside the distance it still enters.
+        let dir = state_dir("live-inside");
+        let _vars = OwnEnv::new(&dir, &[]);
+        let ex = Fake {
+            live_price: Some(close + 0.99 * distance),
+            ..entry_fake()
+        };
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_live_price_no_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, fake) in [
+            (
+                "error",
+                Fake {
+                    live_error: Some("timeout".into()),
+                    ..entry_fake()
+                },
+            ),
+            (
+                "empty",
+                Fake {
+                    live_empty: true,
+                    ..entry_fake()
+                },
+            ),
+            (
+                "zero",
+                Fake {
+                    live_price: Some(0.0),
+                    ..entry_fake()
+                },
+            ),
+            (
+                "not a number",
+                Fake {
+                    live_price: Some(f64::NAN),
+                    ..entry_fake()
+                },
+            ),
+        ] {
+            let dir = state_dir("live-none");
+            let _vars = OwnEnv::new(&dir, &[]);
+            live_cycle(&fake, &breakout_config(), &quiet_params()).await;
+            nothing_placed_or_recorded(&fake, &dir, name);
+            assert_eq!(count(&fake, "klines1m"), 1, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_one_hour_gate_blocks_before_the_live_price_is_asked() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("live-gate");
+        let _vars = OwnEnv::new(&dir, &[]);
+        // Rising 1h candles: RSI far above 75, so the long is held back.
+        let params = StrategyParams {
+            entry_rsi_1h: 25.0,
+            ..quiet_params()
+        };
+        let ex = Fake {
+            live_error: Some("must not be asked".into()),
+            ..entry_fake()
+        };
+        live_cycle(&ex, &breakout_config(), &params).await;
+        assert_eq!(count(&ex, "klines1m"), 0, "{:?}", ex.log());
+        nothing_placed_or_recorded(&ex, &dir, "gate");
     }
 
     // ----- scaling into the bot's own winners (PYRAMID_PARTS) -----

@@ -44,10 +44,9 @@ const RECOVERED: f64 = 60.0;
 /// covered once it falls back under `FADED`. Mirrors of the long thresholds.
 const OVERBOUGHT: f64 = 70.0;
 const FADED: f64 = 40.0;
-/// Stops for the new strategies sit this many *trend-interval* ATRs below
-/// entry. A signal-interval ATR is so tight on 15m bars that fees and noise
-/// would decide most trades.
-const STOP_ATR: f64 = 1.5;
+// Stops for the new strategies sit `params.stop_atr` *trend-interval* ATRs
+// from entry (default [`strategy::DEFAULT_STOP_ATR`], 1.5). A signal-interval
+// ATR is so tight on 15m bars that fees and noise would decide most trades.
 
 impl StrategyKind {
     pub const ALL: [StrategyKind; 3] = [
@@ -93,8 +92,8 @@ impl StrategyKind {
     ) -> TradeSignal {
         match self {
             StrategyKind::TrendPullback => strategy::evaluate(symbol, snap, params),
-            StrategyKind::Breakout => breakout(symbol, snap, signal_candles),
-            StrategyKind::MeanReversion => mean_reversion(symbol, snap, signal_candles),
+            StrategyKind::Breakout => breakout(symbol, snap, signal_candles, params),
+            StrategyKind::MeanReversion => mean_reversion(symbol, snap, signal_candles, params),
         }
     }
 }
@@ -110,15 +109,19 @@ impl StrategyKind {
     ) -> ShortDecision {
         match self {
             StrategyKind::TrendPullback => strategy::evaluate_short(snap, params),
-            StrategyKind::Breakout => breakout_short(snap, signal_candles),
-            StrategyKind::MeanReversion => mean_reversion_short(snap, signal_candles),
+            StrategyKind::Breakout => breakout_short(snap, signal_candles, params),
+            StrategyKind::MeanReversion => mean_reversion_short(snap, signal_candles, params),
         }
     }
 }
 
 /// Close below the lowest low of the channel while under EMA200; covered on a
 /// close above the recent high.
-fn breakout_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
+fn breakout_short(
+    snap: &IndicatorSnapshot,
+    bars: &[Candle],
+    params: &StrategyParams,
+) -> ShortDecision {
     let price = snap.current_price;
     let n = bars.len();
     if n < BREAKOUT_LOOKBACK + 1 {
@@ -136,12 +139,16 @@ fn breakout_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
         return ShortDecision::Cover;
     }
     if price < channel_low && price < snap.ema_200 {
-        return short_with_atr_stop(snap);
+        return short_with_atr_stop(snap, params);
     }
     ShortDecision::Hold
 }
 
-fn mean_reversion_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecision {
+fn mean_reversion_short(
+    snap: &IndicatorSnapshot,
+    bars: &[Candle],
+    params: &StrategyParams,
+) -> ShortDecision {
     let closes: Vec<f64> = bars.iter().map(|c| c.close).collect();
     let Some(rsi) = indicators::rsi(&closes, 14)
         .last()
@@ -154,23 +161,28 @@ fn mean_reversion_short(snap: &IndicatorSnapshot, bars: &[Candle]) -> ShortDecis
         return ShortDecision::Cover;
     }
     if rsi > OVERBOUGHT && snap.current_price < snap.ema_200 {
-        return short_with_atr_stop(snap);
+        return short_with_atr_stop(snap, params);
     }
     ShortDecision::Hold
 }
 
-/// A short with its stop `STOP_ATR` trend ATRs above price. No usable ATR, no
+/// A short with its stop `stop_atr` trend ATRs above price. No usable ATR, no
 /// trade.
-fn short_with_atr_stop(snap: &IndicatorSnapshot) -> ShortDecision {
+fn short_with_atr_stop(snap: &IndicatorSnapshot, params: &StrategyParams) -> ShortDecision {
     if !(snap.atr_14.is_finite() && snap.atr_14 > 0.0) {
         return ShortDecision::Hold;
     }
     ShortDecision::Enter {
-        stop_loss: snap.current_price + STOP_ATR * snap.atr_14,
+        stop_loss: snap.current_price + params.stop_atr * snap.atr_14,
     }
 }
 
-fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSignal {
+fn breakout(
+    symbol: &str,
+    snap: &IndicatorSnapshot,
+    bars: &[Candle],
+    params: &StrategyParams,
+) -> TradeSignal {
     let price = snap.current_price;
     let n = bars.len();
     if n < BREAKOUT_LOOKBACK + 1 {
@@ -196,6 +208,7 @@ fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSig
         return buy_with_atr_stop(
             symbol,
             snap,
+            params,
             format!(
                 "Breakout: {price:.2} above {BREAKOUT_LOOKBACK}-bar high {channel_high:.2}, \
                  above EMA200 {:.2}",
@@ -206,7 +219,12 @@ fn breakout(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSig
     hold(symbol, snap, "no breakout")
 }
 
-fn mean_reversion(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> TradeSignal {
+fn mean_reversion(
+    symbol: &str,
+    snap: &IndicatorSnapshot,
+    bars: &[Candle],
+    params: &StrategyParams,
+) -> TradeSignal {
     let closes: Vec<f64> = bars.iter().map(|c| c.close).collect();
     let Some(rsi) = indicators::rsi(&closes, 14)
         .last()
@@ -227,6 +245,7 @@ fn mean_reversion(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> Tr
         return buy_with_atr_stop(
             symbol,
             snap,
+            params,
             format!(
                 "Oversold dip: signal RSI {rsi:.1} < {OVERSOLD}, price above EMA200 {:.2}",
                 snap.ema_200
@@ -236,14 +255,19 @@ fn mean_reversion(symbol: &str, snap: &IndicatorSnapshot, bars: &[Candle]) -> Tr
     hold(symbol, snap, &format!("signal RSI {rsi:.1}"))
 }
 
-/// A BUY with its stop `STOP_ATR` trend ATRs below price and a 2R target. No
+/// A BUY with its stop `stop_atr` trend ATRs below price and a 2R target. No
 /// usable ATR means no measurable risk, so no trade.
-fn buy_with_atr_stop(symbol: &str, snap: &IndicatorSnapshot, reasoning: String) -> TradeSignal {
+fn buy_with_atr_stop(
+    symbol: &str,
+    snap: &IndicatorSnapshot,
+    params: &StrategyParams,
+    reasoning: String,
+) -> TradeSignal {
     let price = snap.current_price;
     if !(snap.atr_14.is_finite() && snap.atr_14 > 0.0) {
         return hold(symbol, snap, "ATR not computable");
     }
-    let stop = price - STOP_ATR * snap.atr_14;
+    let stop = price - params.stop_atr * snap.atr_14;
     if stop <= 0.0 {
         return hold(symbol, snap, "stop below zero");
     }
@@ -487,5 +511,97 @@ mod tests {
         no_atr.atr_14 = f64::NAN;
         let s = StrategyKind::Breakout.evaluate("X", &no_atr, &bars, &Default::default());
         assert_ne!(s.signal, Signal::Buy);
+    }
+
+    fn stop_params(stop_atr: f64) -> StrategyParams {
+        StrategyParams {
+            stop_atr,
+            ..Default::default()
+        }
+    }
+
+    /// Falling closes: the mean-reversion long and its mirror both trigger.
+    fn drift(from: f64, step: f64) -> Vec<Candle> {
+        (0..40)
+            .map(|i| {
+                let c = from + i as f64 * step;
+                bar(i, c - 0.1, c + 0.1, c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_breakout_stop_follows_stop_atr_and_defaults_to_one_and_a_half() {
+        // ATR 2: price 103 long, 97 short.
+        let bars = flat_then(103.0);
+        for (stop_atr, long_stop) in [(0.5, 102.0), (1.5, 100.0), (3.0, 97.0)] {
+            let s =
+                StrategyKind::Breakout.evaluate("X", &snap(103.0), &bars, &stop_params(stop_atr));
+            assert_eq!(s.signal, Signal::Buy);
+            assert_eq!(s.stop_loss, long_stop, "long at {stop_atr}");
+            // The 2R target follows the stop distance.
+            assert_eq!(s.take_profit, 103.0 + 2.0 * (103.0 - long_stop));
+        }
+        let default =
+            StrategyKind::Breakout.evaluate("X", &snap(103.0), &bars, &Default::default());
+        assert_eq!(default.stop_loss, 100.0);
+
+        let bars = flat_then(97.0);
+        let mut below = snap(97.0);
+        below.ema_200 = 105.0;
+        for (stop_atr, short_stop) in [(0.5, 98.0), (1.5, 100.0), (3.0, 103.0)] {
+            let d = StrategyKind::Breakout.evaluate_short(&below, &bars, &stop_params(stop_atr));
+            assert_eq!(
+                d,
+                ShortDecision::Enter {
+                    stop_loss: short_stop
+                },
+                "short at {stop_atr}"
+            );
+        }
+        let d = StrategyKind::Breakout.evaluate_short(&below, &bars, &Default::default());
+        assert_eq!(d, ShortDecision::Enter { stop_loss: 100.0 });
+    }
+
+    #[test]
+    fn the_mean_reversion_stop_follows_stop_atr_and_defaults_to_one_and_a_half() {
+        let falling = drift(120.0, -0.5);
+        let price = falling.last().unwrap().close;
+        for (stop_atr, distance) in [(0.5, 1.0), (1.5, 3.0)] {
+            let s = StrategyKind::MeanReversion.evaluate(
+                "X",
+                &snap(price),
+                &falling,
+                &stop_params(stop_atr),
+            );
+            assert_eq!(s.signal, Signal::Buy, "{}", s.reasoning);
+            assert_eq!(s.stop_loss, price - distance, "long at {stop_atr}");
+        }
+        let s =
+            StrategyKind::MeanReversion.evaluate("X", &snap(price), &falling, &Default::default());
+        assert_eq!(s.stop_loss, price - 3.0);
+
+        let rising = drift(80.0, 0.5);
+        let price = rising.last().unwrap().close;
+        let mut below = snap(price);
+        below.ema_200 = 120.0;
+        for (stop_atr, distance) in [(0.5, 1.0), (1.5, 3.0)] {
+            let d =
+                StrategyKind::MeanReversion.evaluate_short(&below, &rising, &stop_params(stop_atr));
+            assert_eq!(
+                d,
+                ShortDecision::Enter {
+                    stop_loss: price + distance
+                },
+                "short at {stop_atr}"
+            );
+        }
+        let d = StrategyKind::MeanReversion.evaluate_short(&below, &rising, &Default::default());
+        assert_eq!(
+            d,
+            ShortDecision::Enter {
+                stop_loss: price + 3.0
+            }
+        );
     }
 }

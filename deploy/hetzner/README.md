@@ -268,6 +268,38 @@ What this means in practice:
 
 Try it with a small amount first (see the PR for the plan).
 
+## The initial stop and the entry price (`STOP_ATR`)
+
+`STOP_ATR` is how far the initial stop of a new entry sits from the price, in
+daily (trend-interval) ATRs, for the `breakout` and `mean_reversion`
+strategies. Unset, or anything that is not a finite number from 0.2 to 3.0, it
+is 1.5, and the bot warns at startup when a value was set but rejected. The
+position is sized so that the stop costs `RISK_PER_TRADE` of the equity, so a
+tighter stop buys a bigger position for the same risk (and a loss in a
+quieter market stops it out sooner). Set it in `settings.env`; the startup
+log line `Initial stop ... x trend ATR` shows the value in force.
+
+Whatever the value, an entry is planned from the live price, not from the
+close of the last closed signal candle:
+
+- the stop distance is the one the strategy planned (`STOP_ATR` x ATR, or the
+  swing for `trend_pullback`), laid out from the close of the newest 1-minute
+  candle, and the size is calculated at that price;
+- no 1-minute price (failed call, no candle, a value that is not a positive
+  number) means no entry this cycle; the next cycle tries again;
+- when the live price is a full stop distance or more away from the signal
+  candle's close, in either direction, the signal is dropped («signal no
+  longer near its close») instead of entering with a stop that is already
+  passed or a move that has already run.
+
+A position of the bot's own found without a stop gets an emergency stop at
+`STOP_ATR` x ATR from the mark (2 % without an ATR), never farther than 80 %
+of the way to its liquidation price.
+
+The bot no longer changes leverage at startup, on any pair. It sets its
+`LEVERAGE` right before its own entry, so a pair where the owner only has
+resting orders keeps the leverage he chose.
+
 ## Day to day
 
 | Task | Command |
