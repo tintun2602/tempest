@@ -47,9 +47,9 @@ account gone within a month in about 93 of 100 simulated paths at 30 % risk (see
 showed»). He was told once with those numbers; «4t» from him means `SIGNAL_INTERVAL=4h` and no `POLL_INTERVAL_SECONDS`
 line. Each position
 gets at most a third of the margin (equity / MAX_OPEN_POSITIONS).
-`BREAKEVEN_ROI_PCT=75`: at +75 % on margin (2.5 % at 30x) the stop moves to the entry
-(owner, 2026-12-10 with 30x; 125 at 50x from 2026-12-07; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
-`KEEP_PROFIT_PCT=15`, `KEEP_FROM_ROI_PCT=75` (2026-12-10, HQ under the owner's «gjør det du må, målet er 1000 dollar»; 50 from 2026-12-05, owner's «bygg 50%»; 75 = 2.5 % at 30x): from that ROI the stop keeps 15 % of the gain
+`BREAKEVEN_ROI_PCT=125`: at +125 % on margin (2.5 % at 50x) the stop moves to the entry
+(2026-12-17 with 50x; 75 at 30x from 2026-12-10, owner; 125 at 50x from 2026-12-07; 50 at 20x from 2026-12-05 after a lab test beat 100 in every large period; 100 from 2026-11-10; a stop already at or past the entry is left alone).
+`KEEP_PROFIT_PCT=15`, `KEEP_FROM_ROI_PCT=125` (125 = 2.5 % at 50x from 2026-12-17; 2026-12-10, HQ under the owner's «gjør det du må, målet er 1000 dollar»; 50 from 2026-12-05, owner's «bygg 50%»; 75 = 2.5 % at 30x): from that ROI the stop keeps 15 % of the gain
 at the mark (tightening only, so 15 % of the best gain seen at the 5-minute polls). Half choked the winners; see «What the lab showed».
 `TRAILING_STOP_ATR=2` (owner, 2026-11-20; 3 from 2026-11-19): no fixed target; the stop trails the
 mark at 2 x the trend ATR, tightening only, moved at most every 0.1 ATR.
@@ -106,7 +106,7 @@ and never more than 80 % of the way to liquidation.
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
 no long while it is over 75.
-`LEVERAGE=30` in settings.env (owner, 2026-12-10; 50 from 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=50` at every account size (owner, 2026-12-15: «50% lets fucking gooo», told once that two stops together take the whole account; 30 from 2026-12-14: «Øk risiko. Når botten først treffer så treffer den godt»; 30 is where the simulation's chance of 1000 within 12 months peaks, 26 % with 49 % losing the account, against 20 % and 23 % at 20 % risk; three stops together cost 90 %. 20 from 2026-12-10, the floor the owner named on 2026-11-14; 40 earlier that day, 60 from 2026-12-07, 40 before). `RISK_STEPS` is blank: the owner's steps from 2026-11-21 (`1000:35,2500:30,5000:25,10000:20`, lower risk
+`LEVERAGE=50` in settings.env (owner, 2026-12-17: «Jeg vil fortsatt ha 50x»; it sets only the margin locked, not the size; 30 from 2026-12-10, owner; 50 from 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=50` at every account size (owner, 2026-12-15: «50% lets fucking gooo», told once that two stops together take the whole account; 30 from 2026-12-14: «Øk risiko. Når botten først treffer så treffer den godt»; 30 is where the simulation's chance of 1000 within 12 months peaks, 26 % with 49 % losing the account, against 20 % and 23 % at 20 % risk; three stops together cost 90 %. 20 from 2026-12-10, the floor the owner named on 2026-11-14; 40 earlier that day, 60 from 2026-12-07, 40 before). `RISK_STEPS` is blank: the owner's steps from 2026-11-21 (`1000:35,2500:30,5000:25,10000:20`, lower risk
 as the futures equity grows) would now raise the risk above 1000 USDC, so they wait for new numbers from him (30 from 2026-11-14 evening, 20 earlier that day; was 80, which the margin cap held
 at about 58 % of equity per stop).
 
