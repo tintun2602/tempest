@@ -1768,6 +1768,28 @@ async fn manage_symbol<E: FuturesExchange>(
             return Ok(Traded::Nothing);
         }
     };
+    if let Some(max_bps) = max_spread_bps() {
+        let label = if short { "SHORT" } else { "LONG" };
+        let (bid, ask) = match ex.book_ticker(symbol).await {
+            Ok(book) => book,
+            Err(e) if is_rate_limited(&e) => return Err(e),
+            Err(e) => {
+                warn!("{symbol}: {label} signal skipped: no order book ({e}); entry waits");
+                return Ok(Traded::Nothing);
+            }
+        };
+        match spread_bps(bid, ask) {
+            None => {
+                info!("{symbol}: {label} signal skipped: book unreadable (bid {bid}, ask {ask})");
+                return Ok(Traded::Nothing);
+            }
+            Some(x) if x > max_bps => {
+                info!("{symbol}: {label} signal skipped: spread {x:.1} bps is over {max_bps} bps");
+                return Ok(Traded::Nothing);
+            }
+            Some(x) => info!("{symbol}: {label} entry: spread {x:.1} bps (limit {max_bps} bps)"),
+        }
+    }
     let with_target = params.trailing_stop_atr <= 0.0;
     // Recorded before the order goes out: a crash or an error from here on
     // leaves the pair marked, and the next cycle reconciles (flat clears it,
@@ -1826,6 +1848,24 @@ async fn manage_symbol<E: FuturesExchange>(
         own_pyramid_start(ex, symbol, short, snap.atr_14).await;
     }
     Ok(Traded::Opened)
+}
+
+/// `MAX_SPREAD_BPS`: the widest bid/ask spread an entry may be made into.
+/// Unset, empty, zero or invalid: no gate.
+fn max_spread_bps() -> Option<f64> {
+    std::env::var("MAX_SPREAD_BPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Spread in basis points of the mid price; `None` for a book that cannot
+/// be right (not finite or not positive, or crossed).
+fn spread_bps(bid: f64, ask: f64) -> Option<f64> {
+    if !(bid.is_finite() && ask.is_finite() && bid > 0.0 && ask > 0.0 && ask >= bid) {
+        return None;
+    }
+    Some((ask - bid) / ((ask + bid) / 2.0) * 10_000.0)
 }
 
 /// The trend candles (newest may be forming) and the closed signal candles.
@@ -3737,6 +3777,10 @@ mod tests {
         live_empty: bool,
         /// How long ago the served 1m candle opened (default 30 s).
         live_age_ms: Option<u64>,
+        /// Best bid and ask served by `book_ticker` (default: a tight book).
+        book: Option<(f64, f64)>,
+        /// Every book_ticker request fails with this error.
+        book_error: Option<String>,
     }
 
     impl Fake {
@@ -3760,6 +3804,13 @@ mod tests {
     }
 
     impl FuturesExchange for Fake {
+        async fn book_ticker(&self, symbol: &str) -> Result<(f64, f64), String> {
+            self.push(format!("book {symbol}"));
+            if let Some(e) = &self.book_error {
+                return Err(e.clone());
+            }
+            Ok(self.book.unwrap_or((1_499.95, 1_500.05)))
+        }
         async fn klines(
             &self,
             symbol: &str,
@@ -10295,5 +10346,201 @@ mod tests {
             daily_drawdown_limit: 0.05,
             strategy: StrategyKind::TrendPullback,
         }
+    }
+
+    // ----- spread gate (MAX_SPREAD_BPS) -----
+
+    fn book_of(bid: f64, ask: f64) -> Fake {
+        Fake {
+            book: Some((bid, ask)),
+            ..entry_fake()
+        }
+    }
+
+    #[test]
+    fn the_spread_gate_reads_its_setting_and_the_book() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (v, want) in [
+            ("", None),
+            ("0", None),
+            ("abc", None),
+            ("-5", None),
+            ("NaN", None),
+            ("20", Some(20.0)),
+        ] {
+            std::env::set_var("MAX_SPREAD_BPS", v);
+            assert_eq!(max_spread_bps(), want, "{v}");
+        }
+        std::env::remove_var("MAX_SPREAD_BPS");
+        assert_eq!(max_spread_bps(), None);
+        let x = spread_bps(99.0, 101.0).unwrap();
+        assert!((x - 200.0).abs() < 1e-9, "{x}");
+        for (b, a) in [
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (2.0, 1.0),
+            (-1.0, 1.0),
+        ] {
+            assert!(spread_bps(b, a).is_none(), "{b} {a}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn with_the_spread_gate_off_no_book_is_read_and_the_entry_proceeds() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("spread-off");
+        let _vars = OwnEnv::new(&dir, &[]);
+        for v in [None, Some(""), Some("0"), Some("junk")] {
+            match v {
+                Some(v) => std::env::set_var("MAX_SPREAD_BPS", v),
+                None => std::env::remove_var("MAX_SPREAD_BPS"),
+            }
+            let dir = state_dir("spread-off-run");
+            std::env::set_var("STATE_DIR", &dir);
+            // A hopeless book and a failing call: neither may matter.
+            let ex = Fake {
+                book: Some((1.0, 9_999.0)),
+                book_error: Some("must not be asked".into()),
+                ..entry_fake()
+            };
+            live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+            assert_eq!(count(&ex, "book"), 0, "{v:?}: {:?}", ex.log());
+            assert_eq!(markets(&ex).len(), 1, "{v:?}: {:?}", ex.log());
+        }
+        std::env::remove_var("MAX_SPREAD_BPS");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_spread_under_the_limit_enters() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("spread-under");
+        let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+        // 10 bps wide.
+        let ex = book_of(1_499.25, 1_500.75);
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert_eq!(count(&ex, "book"), 1, "{:?}", ex.log());
+        assert_eq!(markets(&ex).len(), 1, "{:?}", ex.log());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_spread_over_the_limit_skips_and_keeps_the_candle() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let close = now - 120_000;
+        let dir = state_dir("spread-over");
+        let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+        // 100 bps wide.
+        let wide = Fake {
+            candles: Some(breakout_candles_closing_at(close)),
+            ..book_of(1_492.5, 1_507.5)
+        };
+        live_cycle(&wide, &breakout_config(), &quiet_params()).await;
+        assert_eq!(count(&wide, "book"), 1, "{:?}", wide.log());
+        nothing_placed_or_recorded(&wide, &dir, "wide spread");
+        assert_eq!(used_candle(&dir), None, "the candle must stay unused");
+        // The book recovers on a later poll: the same candle still enters.
+        let tight = entry_fake_closing_at(close);
+        live_cycle(&tight, &breakout_config(), &quiet_params()).await;
+        assert_eq!(markets(&tight).len(), 1, "{:?}", tight.log());
+        assert_eq!(used_candle(&dir), Some(close));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unreadable_book_means_no_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (bid, ask)) in [
+            (1_500.5, 1_499.5),
+            (0.0, 1_500.0),
+            (1_500.0, 0.0),
+            (f64::NAN, 1_500.0),
+            (1_500.0, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = state_dir(&format!("spread-bad-{i}"));
+            let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+            let ex = book_of(bid, ask);
+            live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+            assert_eq!(count(&ex, "book"), 1, "{bid} {ask}");
+            nothing_placed_or_recorded(&ex, &dir, "bad book");
+            assert_eq!(used_candle(&dir), None, "{bid} {ask}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failing_book_call_means_no_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("spread-error");
+        let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+        let ex = Fake {
+            book_error: Some("HTTP error: timeout".into()),
+            ..entry_fake()
+        };
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert_eq!(count(&ex, "book"), 1);
+        nothing_placed_or_recorded(&ex, &dir, "book error");
+        assert_eq!(used_candle(&dir), None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rate_limited_book_call_reaches_the_back_off() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("spread-limited");
+        let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+        let ex = Fake {
+            book_error: Some("Binance API error -1003: Too many requests".into()),
+            ..entry_fake()
+        };
+        let err = manage_symbol(
+            &ex,
+            &breakout_config(),
+            20,
+            "ETHUSDC",
+            None,
+            true,
+            true,
+            &quiet(),
+            &quiet_params(),
+            &mut Owned::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_rate_limited(&err), "{err}");
+        nothing_placed_or_recorded(&ex, &dir, "rate limited book");
+        assert_eq!(used_candle(&dir), None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_spread_gate_leaves_held_positions_alone() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = state_dir("spread-held");
+        let _vars = OwnEnv::new(&dir, &[("MAX_SPREAD_BPS", "20")]);
+        // A held position (the owner's, no record) is managed without the
+        // entry path, so a wide book is never looked at.
+        let ex = Fake {
+            book: Some((1.0, 9_999.0)),
+            book_error: Some("must not be asked".into()),
+            ..entry_fake()
+        };
+        ex.positions.lock().unwrap().push(FuturesPosition {
+            symbol: "ETHUSDC".into(),
+            amount: 0.01,
+            entry_price: 1_400.0,
+            mark_price: 1_500.0,
+            liquidation_price: 0.0,
+        });
+        live_cycle(&ex, &breakout_config(), &quiet_params()).await;
+        assert_eq!(count(&ex, "book"), 0, "{:?}", ex.log());
     }
 }

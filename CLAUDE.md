@@ -106,6 +106,10 @@ and never more than 80 % of the way to liquidation.
 long) with the trade in profit sells half once; remembered in `/var/lib/tempest/lock-state.txt`.
 `ENTRY_RSI_1H=25` (owner, 2026-11-21): no short while the last closed hour's RSI(14) is under 25,
 no long while it is over 75.
+`MAX_SPREAD_BPS=20` (Gamma, 2026-12-21, after the owner's «Alright» to a liquidity stop): just before an entry the
+bot reads the best bid and ask (`/fapi/v1/ticker/bookTicker`) and skips the entry while the spread is over 20 bps or
+the book is unreadable or the call fails; the candle is not used up, so a later poll in the 30 minutes can still
+enter. Each entry logs its spread. Unset or 0 = off.
 `LEVERAGE=50` in settings.env (owner, 2026-12-17: «Jeg vil fortsatt ha 50x»; it sets only the margin locked, not the size; 30 from 2026-12-10, owner; 50 from 2026-12-07; wins over bot.env's 20). `RISK_PER_TRADE_PCT=50` at every account size (owner, 2026-12-15: «50% lets fucking gooo», told once that two stops together take the whole account; 30 from 2026-12-14: «Øk risiko. Når botten først treffer så treffer den godt»; 30 is where the simulation's chance of 1000 within 12 months peaks, 26 % with 49 % losing the account, against 20 % and 23 % at 20 % risk; three stops together cost 90 %. 20 from 2026-12-10, the floor the owner named on 2026-11-14; 40 earlier that day, 60 from 2026-12-07, 40 before). `RISK_STEPS` is blank: the owner's steps from 2026-11-21 (`1000:35,2500:30,5000:25,10000:20`, lower risk
 as the futures equity grows) would now raise the risk above 1000 USDC, so they wait for new numbers from him (30 from 2026-11-14 evening, 20 earlier that day; was 80, which the margin cap held
 at about 58 % of equity per stop).

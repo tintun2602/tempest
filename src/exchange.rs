@@ -512,6 +512,9 @@ pub trait FuturesExchange {
 
     fn filters(&self, symbol: &str) -> impl Future<Output = Result<SymbolFilters, String>> + Send;
 
+    /// Best bid and best ask of the order book (public, no key).
+    fn book_ticker(&self, symbol: &str) -> impl Future<Output = Result<(f64, f64), String>> + Send;
+
     fn account(&self) -> impl Future<Output = Result<FuturesAccount, String>> + Send;
 
     /// Every position with a non-zero amount.

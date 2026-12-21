@@ -134,6 +134,21 @@ impl FuturesExchange for BinanceFuturesClient {
         Ok(filters)
     }
 
+    async fn book_ticker(&self, symbol: &str) -> Result<(f64, f64), String> {
+        let resp = self
+            .public_get(&format!("/fapi/v1/ticker/bookTicker?symbol={symbol}"))
+            .await?;
+        let field = |k: &str| {
+            resp.get(k)
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse::<f64>().ok())
+        };
+        match (field("bidPrice"), field("askPrice")) {
+            (Some(bid), Some(ask)) => Ok((bid, ask)),
+            _ => Err(format!("bookTicker request failed: {resp}")),
+        }
+    }
+
     async fn account(&self) -> Result<FuturesAccount, String> {
         let resp = self
             .signed(reqwest::Method::GET, "/fapi/v3/account", "")
