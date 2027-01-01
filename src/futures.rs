@@ -3368,11 +3368,6 @@ fn status_lines_for(
         .map(|o| if o.quantity > 0.0 { o.quantity } else { qty })
         .sum::<f64>()
         .min(qty);
-    let target = orders
-        .iter()
-        .filter(|o| o.kind == Some(TriggerKind::TakeProfit) && o.side == closing)
-        .map(|o| o.trigger_price)
-        .reduce(|a, b| if short { a.max(b) } else { a.min(b) });
     let mark = p.mark_price;
     let away = |level: f64| (level - mark).abs() / mark * 100.0;
     let pnl = p.amount * (mark - p.entry_price);
@@ -3383,41 +3378,37 @@ fn status_lines_for(
     } * 100.0;
     let coin = p.symbol.trim_end_matches("USDC");
     let mut danger = stop.is_none();
-    let mut lines = vec![
-        format!(
-            "{} *{coin}* {}",
-            if pnl >= 0.0 { "\u{1f7e2}" } else { "\u{1f534}" },
-            if short { "SHORT" } else { "LONG" }
-        ),
-        format!("Størrelse: {:.0} USDC", qty * mark),
-        format!("Inn: {}", fmt_num(p.entry_price)),
-        format!("Nå: {}", fmt_num(mark)),
-        format!("PnL: `{pnl:+.0}` ({pct:+.1} %)"),
-    ];
+    // Owner 2027-01-01 («Jeg vil bare se hvor mye jeg har tjent. For mye
+    // tekst»): one line with the result, a second only when something is wrong.
+    let mut lines = vec![format!(
+        "{} *{coin}* {} `{pnl:+.0}` USDC ({pct:+.1} %)",
+        if pnl >= 0.0 { "\u{1f7e2}" } else { "\u{1f534}" },
+        if short { "SHORT" } else { "LONG" }
+    )];
+    let mut warn: Vec<String> = Vec::new();
     match stop {
         Some(sl) => {
-            danger |= stop_near && away(sl) < 1.0;
-            lines.push(format!("SL: {} ({:.1} % unna)", fmt_num(sl), away(sl)));
+            if stop_near && away(sl) < 1.0 {
+                danger = true;
+                warn.push(format!("SL {:.1} % unna", away(sl)));
+            }
             if covered + 1e-9 < qty {
                 danger = true;
-                lines.push(format!(
-                    "\u{26a0}\u{fe0f} SL dekker bare {:.0} % av posisjonen",
-                    covered / qty * 100.0
-                ));
+                warn.push(format!("SL dekker {:.0} %", covered / qty * 100.0));
             }
         }
-        None => lines.push("\u{26a0}\u{fe0f} SL: ingen".to_string()),
+        None => warn.push("ingen SL".to_string()),
     }
-    lines.push(target.map_or("TP: \u{2013}".to_string(), |t| {
-        format!("TP: {} ({:.1} % unna)", fmt_num(t), away(t))
-    }));
     if p.liquidation_price > 0.0 {
-        danger |= away(p.liquidation_price) < 2.0;
-        lines.push(format!(
-            "Likvidasjon: {} ({:.1} % unna)",
-            fmt_num(p.liquidation_price),
-            away(p.liquidation_price)
-        ));
+        let liq = away(p.liquidation_price);
+        let near = liq < 2.0;
+        danger |= near;
+        if near || stop.is_none() {
+            warn.push(format!("likv. {liq:.1} % unna"));
+        }
+    }
+    if !warn.is_empty() {
+        lines.push(format!("\u{26a0}\u{fe0f} {}", warn.join(" \u{b7} ")));
     }
     (lines.join("\n"), danger)
 }
@@ -4335,17 +4326,19 @@ mod tests {
         let orders = vec![("BTCUSDC".to_string(), vec![stop])];
         let (text, danger) = status_lines(&pos, &orders[0].1);
         println!("{text}");
-        assert!(text.contains("*BTC* SHORT\nStørrelse: 11691 USDC") && text.contains("`+105`"));
+        assert_eq!(text, "\u{1f7e2} *BTC* SHORT `+105` USDC (+0.9 %)");
+        let (bare, bare_danger) = status_lines(&pos, &[]);
+        assert!(bare_danger);
         assert!(
-            text.contains("SL: 49400 (4.3 % unna)")
-                && text.contains("Likvidasjon: 50070 (5.7 % unna)")
+            bare.ends_with("\u{26a0}\u{fe0f} ingen SL \u{b7} likv. 5.7 % unna"),
+            "{bare}"
         );
         let half = TriggerOrder {
             quantity: 0.117,
             ..orders[0].1[0].clone()
         };
         let (partial, warn) = status_lines(&pos, &[half]);
-        assert!(warn && partial.contains("dekker bare 47 %"));
+        assert!(warn && partial.contains("SL dekker 47 %"));
         assert!(!danger);
 
         let t0 = 10 * HOUR_MS;

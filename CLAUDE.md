@@ -62,7 +62,8 @@ side that is bigger than the bot opened (he added to it or re-opened it: the rec
 told once on Telegram, the stop stays). The trading loop never touches the owner's positions (no
 stop, no exit, no cancel, no leverage change at startup, and orders resting on a flat pair without a
 record are left alone); they still count toward `MAX_OPEN_POSITIONS` and get the watch services
-below (Telegram status, stop guard, pyramid). After its own position is gone the bot cancels only
+below (Telegram status, stop guard, pyramid). The status of a position is one line, coin, side and result in USDC and %, plus a ⚠️ line only for no stop, a stop
+near or covering part, or liquidation near (owner, 2027-01-01: «Jeg vil bare se hvor mye jeg har tjent. For mye tekst»). After its own position is gone the bot cancels only
 what is certainly its own: close-position stop/target orders on that position's closing side, one by
 one, never plain or sized orders (`cancel_own_leftovers`); `FORCE_CLOSE=true` still closes and
 cancels everything. The bot's own positions get the Telegram status too, without the
